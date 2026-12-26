@@ -44,6 +44,8 @@ pub const RULER_H: f32 = 28.0;
 pub const ROLL_KEY_W: f32 = 72.0;
 pub const ROLL_ROWS: usize = 49;
 pub const ROLL_ROW_H: f32 = 22.0;
+pub const MIN_PIXELS_PER_BEAT: f32 = 45.0;
+pub const MAX_PIXELS_PER_BEAT: f32 = 240.0;
 pub const VELOCITY_LANE_H: f32 = 56.0;
 pub const DOCK_TAB_H: f32 = 40.0;
 pub const SPLITTER_H: f32 = 5.0;
@@ -353,7 +355,8 @@ pub struct CadenceApp {
     undo: Vec<Project>,
     redo: Vec<Project>,
     snap: f64,
-    pixels_per_beat: f32,
+    arrange_pixels_per_beat: f32,
+    roll_pixels_per_beat: f32,
     roll_low: u8,
     /// Keep the horizontal Piano Roll viewport following the transport while
     /// playing. Manual navigation remains available when this is off.
@@ -487,7 +490,8 @@ impl CadenceApp {
             undo: Vec::new(),
             redo: Vec::new(),
             snap: 0.25,
-            pixels_per_beat: 110.0,
+            arrange_pixels_per_beat: 110.0,
+            roll_pixels_per_beat: 110.0,
             roll_low: 36,
             roll_follow_playhead: false,
             note_drag: None,
@@ -2139,6 +2143,82 @@ impl Drop for CadenceApp {
 }
 
 // ---------------------------------------------------------------------------
+// Timeline zoom (shared by Arrange and Piano Roll)
+// ---------------------------------------------------------------------------
+
+/// Apply egui's Ctrl+scroll/pinch zoom factor while keeping the beat beneath
+/// the pointer stationary. Normal wheel scrolling has a factor of exactly 1
+/// and therefore never enters this path.
+fn apply_timeline_zoom(
+    ui: &egui::Ui,
+    pixels_per_beat: &mut f32,
+    scroll_x: &mut f32,
+    content_beats: f64,
+) {
+    let viewport = ui.max_rect();
+    let (zoom_factor, pointer) = ui.input(|input| {
+        let zoom = input.zoom_delta();
+        // egui's wheel factor follows its content-scroll direction. Invert
+        // wheel input so forward always zooms in, even if Ctrl is released
+        // before the frame runs; leave genuine pinch factors unchanged.
+        let zoom = if input.multi_touch().is_some() {
+            zoom
+        } else {
+            zoom.recip()
+        };
+        (zoom, input.pointer.hover_pos())
+    });
+    let Some(pointer) = pointer else {
+        return;
+    };
+    if !viewport.contains(pointer) {
+        return;
+    }
+    let pointer_offset = pointer.x - viewport.left();
+    if let Some((new_ppb, new_scroll)) = zoom_timeline_at_pointer(
+        viewport.width(),
+        pointer_offset,
+        *scroll_x,
+        *pixels_per_beat,
+        zoom_factor,
+        content_beats,
+    ) {
+        *pixels_per_beat = new_ppb;
+        *scroll_x = new_scroll;
+    }
+}
+
+/// Pure zoom geometry, separated from input handling for regression tests.
+/// Returns the new pixels-per-beat and horizontal scroll offset.
+pub(crate) fn zoom_timeline_at_pointer(
+    viewport_width: f32,
+    pointer_offset: f32,
+    scroll_x: f32,
+    current_ppb: f32,
+    zoom_factor: f32,
+    content_beats: f64,
+) -> Option<(f32, f32)> {
+    if viewport_width <= 0.0
+        || !zoom_factor.is_finite()
+        || zoom_factor <= 0.0
+        || (zoom_factor - 1.0).abs() <= f32::EPSILON
+        || !current_ppb.is_finite()
+        || current_ppb <= 0.0
+    {
+        return None;
+    }
+    let new_ppb = (current_ppb * zoom_factor).clamp(MIN_PIXELS_PER_BEAT, MAX_PIXELS_PER_BEAT);
+    if (new_ppb - current_ppb).abs() <= f32::EPSILON {
+        return None;
+    }
+    let pointer_offset = pointer_offset.clamp(0.0, viewport_width);
+    let anchor_beat = (scroll_x.max(0.0) + pointer_offset) / current_ppb;
+    let max_scroll = (content_beats.max(0.0) as f32 * new_ppb - viewport_width).max(0.0);
+    let new_scroll = (anchor_beat * new_ppb - pointer_offset).clamp(0.0, max_scroll);
+    Some((new_ppb, new_scroll))
+}
+
+// ---------------------------------------------------------------------------
 // Snapping helpers (shared by the arrange and editor modules)
 // ---------------------------------------------------------------------------
 
@@ -2261,6 +2341,45 @@ mod tests {
         assert_eq!(state.peak, 1.2, "peak did not hold");
         state.reset();
         assert_eq!(state, MeterChannelState::default());
+    }
+
+    #[test]
+    fn ctrl_scroll_zooms_both_directions_around_the_pointer() {
+        let viewport_w = 800.0;
+        let pointer_x = 400.0;
+        let old_scroll = 200.0;
+        let old_ppb = 100.0;
+        let anchor_beat = (old_scroll + pointer_x) / old_ppb;
+
+        let (zoomed_in_ppb, zoomed_in_scroll) =
+            zoom_timeline_at_pointer(viewport_w, pointer_x, old_scroll, old_ppb, 1.2, 64.0)
+                .unwrap();
+        assert!(zoomed_in_ppb > old_ppb);
+        let visible_beat = (zoomed_in_scroll + pointer_x) / zoomed_in_ppb;
+        assert!((visible_beat - anchor_beat).abs() < 0.0001);
+
+        let (zoomed_out_ppb, zoomed_out_scroll) =
+            zoom_timeline_at_pointer(viewport_w, pointer_x, old_scroll, old_ppb, 0.8, 64.0)
+                .unwrap();
+        assert!(zoomed_out_ppb < old_ppb);
+        let visible_beat = (zoomed_out_scroll + pointer_x) / zoomed_out_ppb;
+        assert!((visible_beat - anchor_beat).abs() < 0.0001);
+    }
+
+    #[test]
+    fn timeline_zoom_ignores_plain_scroll_and_clamps_to_valid_bounds() {
+        assert_eq!(
+            zoom_timeline_at_pointer(800.0, 400.0, 200.0, 100.0, 1.0, 64.0),
+            None
+        );
+        let (min_ppb, min_scroll) =
+            zoom_timeline_at_pointer(800.0, 400.0, 200.0, 100.0, 0.01, 64.0).unwrap();
+        assert_eq!(min_ppb, MIN_PIXELS_PER_BEAT);
+        assert_eq!(min_scroll, 0.0);
+        let (max_ppb, max_scroll) =
+            zoom_timeline_at_pointer(800.0, 800.0, 5_600.0, 100.0, 100.0, 64.0).unwrap();
+        assert_eq!(max_ppb, MAX_PIXELS_PER_BEAT);
+        assert_eq!(max_scroll, 64.0 * MAX_PIXELS_PER_BEAT - 800.0);
     }
 
     #[test]

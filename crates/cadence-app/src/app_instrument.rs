@@ -1005,6 +1005,7 @@ const HELP_SECTIONS: &[(&str, &[&str])] = &[
             "Space — play / pause · Home — seek to start",
             "F1 or ? — open this help",
             "Click or drag a ruler — seek",
+            "Ctrl+scroll over Arrange or Piano Roll — zoom only that editor at the pointer",
             "In / Out — edit loop bounds · drag ruler loop handles — set range",
             "Position uses bar.beat.tick · four quarter-note beats per bar",
         ],

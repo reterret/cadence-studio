@@ -53,6 +53,7 @@ No instrument samples or external media downloads are required. The two bundled 
 
 | Input | Action |
 |---|---|
+| Ctrl+scroll over Arrange or Piano Roll | Zoom only that editor in / out while keeping the beat under the pointer stationary |
 | Space | Play / pause when a text field is not focused |
 | Home | Return to beat zero |
 | F1 or ? | Open the scrollable Controls & gestures reference |

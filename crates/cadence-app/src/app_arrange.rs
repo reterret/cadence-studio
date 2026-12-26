@@ -48,7 +48,7 @@ impl CadenceApp {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.add_space(12.0);
                         ui.label(theme::readout_text(
-                            format!("{:.0}", self.pixels_per_beat),
+                            format!("{:.0}", self.arrange_pixels_per_beat),
                             11.0,
                             theme::MUTED,
                         ))
@@ -57,9 +57,12 @@ impl CadenceApp {
                         widgets::slider(
                             ui,
                             "arrange_zoom_slider",
-                            &mut self.pixels_per_beat,
-                            45.0..=240.0,
+                            &mut self.arrange_pixels_per_beat,
+                            MIN_PIXELS_PER_BEAT..=MAX_PIXELS_PER_BEAT,
                             90.0,
+                        )
+                        .on_hover_text(
+                            "Horizontal zoom · Ctrl+scroll over the timeline to zoom at the pointer",
                         );
                         ui.label(theme::section_text("Zoom"));
                         widgets::vsep(ui);
@@ -122,6 +125,16 @@ impl CadenceApp {
                                     );
                                 });
                             } else {
+                                // One zoom path for the ruler and lanes: Ctrl+scroll
+                                // forward zooms in, backward zooms out, anchored at
+                                // the pointer. Plain wheel scrolling is untouched.
+                                let beats = self.arrange_beats();
+                                apply_timeline_zoom(
+                                    ui,
+                                    &mut self.arrange_pixels_per_beat,
+                                    &mut self.arrange_scroll.x,
+                                    beats,
+                                );
                                 self.show_arrange_ruler(ui);
                                 self.show_arrange_lanes(ui, row_h);
                             }
@@ -532,7 +545,7 @@ impl CadenceApp {
     }
 
     fn show_arrange_ruler(&mut self, ui: &mut egui::Ui) {
-        let ppb = self.pixels_per_beat;
+        let ppb = self.arrange_pixels_per_beat;
         let beats = self.arrange_beats();
         let width = beats as f32 * ppb;
         let scroll_x = self.arrange_scroll.x;
@@ -731,7 +744,7 @@ impl CadenceApp {
     }
 
     fn show_arrange_lanes(&mut self, ui: &mut egui::Ui, row_h: f32) {
-        let ppb = self.pixels_per_beat;
+        let ppb = self.arrange_pixels_per_beat;
         let beats = self.arrange_beats();
         let tracks_len = self.project.tracks.len();
         let content = egui::vec2(beats as f32 * ppb, (tracks_len as f32 * row_h).max(row_h));

@@ -222,9 +222,9 @@ impl CadenceApp {
                         && self.transport.is_playing()
                         && self.roll_reveal_note.is_none()
                     {
-                        let content_w = self.arrange_beats() as f32 * self.pixels_per_beat;
+                        let content_w = self.arrange_beats() as f32 * self.roll_pixels_per_beat;
                         let target_x =
-                            self.transport.position() as f32 * self.pixels_per_beat - view_w * 0.35;
+                            self.transport.position() as f32 * self.roll_pixels_per_beat - view_w * 0.35;
                         self.roll_scroll.x = target_x.clamp(0.0, (content_w - view_w).max(0.0));
                     }
                     let mut reveal_applied = false;
@@ -241,8 +241,8 @@ impl CadenceApp {
                             let target_y = row * ROLL_ROW_H + ROLL_ROW_H * 0.5 - view_h * 0.5;
                             self.roll_scroll.y = target_y.clamp(0.0, (content_h - view_h).max(0.0));
                             let center_beat = start + duration * 0.5;
-                            let content_w = self.arrange_beats() as f32 * self.pixels_per_beat;
-                            let target_x = center_beat as f32 * self.pixels_per_beat - view_w * 0.5;
+                            let content_w = self.arrange_beats() as f32 * self.roll_pixels_per_beat;
+                            let target_x = center_beat as f32 * self.roll_pixels_per_beat - view_w * 0.5;
                             self.roll_scroll.x = target_x.clamp(0.0, (content_w - view_w).max(0.0));
                         }
                         self.roll_center_track = Some(track_id);
@@ -304,6 +304,15 @@ impl CadenceApp {
                         Layout::top_down(Align::LEFT),
                         |ui| {
                             ui.spacing_mut().item_spacing.y = 0.0;
+                            // Ctrl+scroll zooms the ruler, grid, and velocity
+                            // lane together while preserving the pointer's beat.
+                            let beats = self.arrange_beats();
+                            apply_timeline_zoom(
+                                ui,
+                                &mut self.roll_pixels_per_beat,
+                                &mut self.roll_scroll.x,
+                                beats,
+                            );
                             self.show_roll_ruler(ui);
                             let grid_h = (right_h - RULER_H - context_h - velocity_h).max(40.0);
                             let width = ui.available_width();
@@ -446,12 +455,13 @@ impl CadenceApp {
                         widgets::slider(
                             ui,
                             "roll_zoom_slider_compact",
-                            &mut self.pixels_per_beat,
-                            45.0..=240.0,
+                            &mut self.roll_pixels_per_beat,
+                            MIN_PIXELS_PER_BEAT..=MAX_PIXELS_PER_BEAT,
                             120.0,
-                        );
+                        )
+                        .on_hover_text("Ctrl+scroll over the Piano Roll to zoom at the pointer");
                         ui.label(theme::readout_text(
-                            format!("{:.0}", self.pixels_per_beat),
+                            format!("{:.0}", self.roll_pixels_per_beat),
                             11.0,
                             theme::MUTED,
                         ));
@@ -464,7 +474,7 @@ impl CadenceApp {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.add_space(8.0);
             ui.label(theme::readout_text(
-                format!("{:.0}", self.pixels_per_beat),
+                format!("{:.0}", self.roll_pixels_per_beat),
                 11.0,
                 theme::MUTED,
             ));
@@ -472,10 +482,11 @@ impl CadenceApp {
             widgets::slider(
                 ui,
                 "roll_zoom_slider",
-                &mut self.pixels_per_beat,
-                45.0..=240.0,
+                &mut self.roll_pixels_per_beat,
+                MIN_PIXELS_PER_BEAT..=MAX_PIXELS_PER_BEAT,
                 80.0,
-            );
+            )
+            .on_hover_text("Ctrl+scroll over the Piano Roll to zoom at the pointer");
             ui.label(theme::section_text("Zoom"));
             widgets::vsep(ui);
             if widgets::small_button(ui, "+", "Computer-keyboard octave up").clicked() {
@@ -956,7 +967,7 @@ impl CadenceApp {
     }
 
     fn show_roll_ruler(&mut self, ui: &mut egui::Ui) {
-        let ppb = self.pixels_per_beat;
+        let ppb = self.roll_pixels_per_beat;
         let beats = self.arrange_beats();
         let width = beats as f32 * ppb;
         let scroll_x = self.roll_scroll.x;
@@ -1042,7 +1053,7 @@ impl CadenceApp {
 
     fn show_roll_grid(&mut self, ui: &mut egui::Ui, track_id: TrackId) {
         let track = self.project.track(track_id).unwrap().clone();
-        let ppb = self.pixels_per_beat;
+        let ppb = self.roll_pixels_per_beat;
         let beats = self.arrange_beats();
         let low = self.roll_low;
         let snap = self.snap;
@@ -1424,7 +1435,7 @@ impl CadenceApp {
 
     fn show_velocity_lane(&mut self, ui: &mut egui::Ui, track_id: TrackId, lane_h: f32) {
         let track = self.project.track(track_id).unwrap().clone();
-        let ppb = self.pixels_per_beat;
+        let ppb = self.roll_pixels_per_beat;
         let beats = self.arrange_beats();
         let width = beats as f32 * ppb;
         let scroll_x = self.roll_scroll.x;
