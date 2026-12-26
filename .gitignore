@@ -1,0 +1,6 @@
+/target
+*.cadence.tmp
+*.wav
+!cadence-demo.wav
+.DS_Store
+Thumbs.db

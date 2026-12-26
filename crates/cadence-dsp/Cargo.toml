@@ -1,0 +1,11 @@
+[package]
+name = "cadence-dsp"
+description = "Low-latency synthesis and offline rendering for Cadence Studio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+cadence-core = { path = "../cadence-core" }
+hound.workspace = true
