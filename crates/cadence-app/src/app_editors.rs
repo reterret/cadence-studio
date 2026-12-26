@@ -54,10 +54,11 @@ impl CadenceApp {
                 Layout::left_to_right(Align::Center),
                 |ui| {
                     let rect = ui.max_rect();
-                    ui.painter().rect_filled(rect, 0.0, theme::BG_APP);
+                    ui.painter().rect_filled(rect, 0.0, theme::BG_PANEL);
                     ui.painter()
                         .line_segment([rect.left_bottom(), rect.right_bottom()], theme::HAIRLINE);
                     ui.spacing_mut().item_spacing.x = 10.0;
+                    ui.add_space(12.0);
 
                     let track = self.project.track(track_id).unwrap().clone();
                     let (chip, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), Sense::hover());
@@ -129,6 +130,7 @@ impl CadenceApp {
                         Layout::left_to_right(Align::Center),
                         |ui| {
                             ui.spacing_mut().item_spacing.x = if compact { 5.0 } else { 8.0 };
+                            ui.add_space(12.0);
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(&selection_text)

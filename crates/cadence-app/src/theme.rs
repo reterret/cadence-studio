@@ -21,20 +21,23 @@ pub const BG_APP: Color32 = Color32::from_rgb(10, 13, 20);
 /// Docked panels: transport deck, track panel, status bar.
 pub const BG_PANEL: Color32 = Color32::from_rgb(17, 22, 31);
 /// Raised surfaces: cards, section headers, tab strip, mixer strips.
-pub const BG_RAISED: Color32 = Color32::from_rgb(27, 34, 46);
+pub const BG_RAISED: Color32 = Color32::from_rgb(30, 38, 51);
 /// Hovered controls.
-pub const BG_HOVER: Color32 = Color32::from_rgb(38, 47, 62);
+pub const BG_HOVER: Color32 = Color32::from_rgb(42, 52, 68);
 /// Pressed / toggled controls.
 pub const BG_ACTIVE: Color32 = Color32::from_rgb(50, 62, 82);
 /// Inset wells: numeric readouts, text inputs, meter wells.
 pub const BG_INSET: Color32 = Color32::from_rgb(7, 10, 16);
+/// Continuous control deck: the transport hardware surface. Sits between the
+/// raised cards and the panel canvas so segmented controls read as one unit.
+pub const BG_DECK: Color32 = Color32::from_rgb(25, 32, 44);
 
 // ---------------------------------------------------------------------------
 // Separators (1 px hairlines)
 // ---------------------------------------------------------------------------
 
-pub const LINE: Color32 = Color32::from_rgb(43, 52, 68);
-pub const LINE_STRONG: Color32 = Color32::from_rgb(74, 88, 110);
+pub const LINE: Color32 = Color32::from_rgb(50, 61, 78);
+pub const LINE_STRONG: Color32 = Color32::from_rgb(84, 99, 124);
 
 // ---------------------------------------------------------------------------
 // Text. FAINT is raised to >= 4.5:1 on every surface (was ~3.0-3.7:1).
@@ -42,7 +45,7 @@ pub const LINE_STRONG: Color32 = Color32::from_rgb(74, 88, 110);
 
 pub const TEXT: Color32 = Color32::from_rgb(238, 241, 247);
 pub const MUTED: Color32 = Color32::from_rgb(172, 181, 197);
-pub const FAINT: Color32 = Color32::from_rgb(143, 154, 172);
+pub const FAINT: Color32 = Color32::from_rgb(150, 161, 179);
 
 // ---------------------------------------------------------------------------
 // Accent — amber, used for meaning: playhead, transport-active states,
@@ -68,8 +71,6 @@ pub const SELECT: Color32 = Color32::from_rgb(125, 190, 255);
 pub const SELECT_FILL: Color32 = Color32::from_rgb(30, 58, 92);
 /// Translucent sky-blue wash for marquees and row highlights.
 pub const SELECT_FILL_SOFT: Color32 = Color32::from_rgba_unmultiplied_const(125, 190, 255, 26);
-/// Dark navy ink for text placed on a filled sky-blue control (active pills).
-pub const SELECT_INK: Color32 = Color32::from_rgb(12, 24, 40);
 
 // ---------------------------------------------------------------------------
 // Semantic state colors
@@ -91,11 +92,11 @@ pub const PLAYHEAD: Color32 = ACCENT_BRIGHT;
 // lines are lower emphasis and always paired with bar lines / snap labels.
 // ---------------------------------------------------------------------------
 
-pub const GRID_BAR: Color32 = Color32::from_rgb(96, 118, 152);
-pub const GRID_BEAT: Color32 = Color32::from_rgb(58, 74, 98);
-pub const GRID_SUB: Color32 = Color32::from_rgb(36, 47, 64);
+pub const GRID_BAR: Color32 = Color32::from_rgb(112, 135, 170);
+pub const GRID_BEAT: Color32 = Color32::from_rgb(72, 90, 116);
+pub const GRID_SUB: Color32 = Color32::from_rgb(48, 62, 82);
 /// Alternating piano-roll rows and other quiet canvas bands.
-pub const GRID_ROW: Color32 = Color32::from_rgb(18, 23, 32);
+pub const GRID_ROW: Color32 = Color32::from_rgb(20, 26, 36);
 /// Loop region fill; always accompanied by 2 px ACCENT boundary lines.
 pub const LOOP_FILL: Color32 = Color32::from_rgba_unmultiplied_const(240, 174, 74, 10);
 
@@ -117,6 +118,17 @@ pub fn card_frame() -> egui::Frame {
         .stroke(HAIRLINE)
         .corner_radius(CORNER_LG)
         .inner_margin(Margin::same(10))
+}
+
+/// Shared modal/dialog surface. Keeping this in the theme prevents library,
+/// creator, export, help, and confirmation windows from drifting into stock
+/// egui chrome as features are added.
+pub fn window_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(BG_PANEL)
+        .stroke(Stroke::new(1.0, LINE_STRONG))
+        .corner_radius(CORNER_LG)
+        .inner_margin(Margin::same(12))
 }
 
 pub const SEMIBOLD_FAMILY: &str = "cadence-semibold";
@@ -334,7 +346,7 @@ pub fn tint(background: Color32, accent: Color32, amount: f32) -> Color32 {
 /// than the old uppercase micro-label, but still distinct from body text.
 pub fn section_text(text: &str) -> egui::RichText {
     egui::RichText::new(text)
-        .size(11.0)
+        .size(11.5)
         .extra_letter_spacing(0.2)
         .color(MUTED)
         .strong()
@@ -345,7 +357,7 @@ pub fn section_text(text: &str) -> egui::RichText {
 /// the top of docked panels, cards, and dialogs to anchor the hierarchy.
 pub fn panel_title(text: &str) -> egui::RichText {
     egui::RichText::new(text)
-        .size(13.5)
+        .size(15.0)
         .color(TEXT)
         .strong()
         .variation("wght", 650.0)
@@ -459,9 +471,7 @@ mod tests {
 
     #[test]
     fn sky_blue_selection_keeps_text_readable() {
-        // Active navigation pills: dark ink on the filled sky-blue select.
-        assert!(contrast_ratio(SELECT_INK, SELECT) >= 4.5);
-        // Text editors and highlighted rows: primary text on the deep fill.
+        // Selected navigation surfaces use primary text on the deep fill.
         assert!(contrast_ratio(TEXT, SELECT_FILL) >= 4.5);
         assert!(contrast_ratio(SELECT, SELECT_FILL) >= 3.0);
         // Sky blue also works as text (hyperlinks, engaged toggle labels).

@@ -12,6 +12,7 @@
 //! gesture-level undo: one checkpoint per drag gesture or discrete change.
 
 use crate::theme;
+use cadence_core::Waveform;
 use eframe::egui::{
     self, Align, Align2, Color32, CursorIcon, FontId, Label, Layout, Pos2, Rect, Response,
     RichText, Sense, Shape, Stroke, StrokeKind, Ui, Vec2,
@@ -68,62 +69,189 @@ pub fn vsep(ui: &mut Ui) {
         .line_segment([rect.center_top(), rect.center_bottom()], theme::HAIRLINE);
 }
 
-/// Labeled control deck used by the transport. The caption and content have
-/// fixed geometry so responsive groups never collapse to egui's 24 px default
-/// horizontal-row height or push neighboring controls out of alignment.
-pub fn control_group<R>(
+/// Full-band vertical rule for the unified header: separates identity,
+/// commands and engine status without floating a 20 px stub.
+pub fn header_rule(ui: &mut Ui) {
+    let height = (ui.available_height() - 14.0).clamp(12.0, 28.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(1.0, height), Sense::hover());
+    ui.painter()
+        .line_segment([rect.center_top(), rect.center_bottom()], theme::HAIRLINE);
+}
+
+/// Continuous control deck: one raised hardware surface for a group of
+/// related segments. Segments are separated by interior hairlines, so the
+/// console reads as a single unit instead of a row of competing cards.
+pub fn deck<R>(
     ui: &mut Ui,
     salt: impl egui::AsIdSalt,
-    caption: &str,
     size: Vec2,
     add: impl FnOnce(&mut Ui) -> R,
-) -> egui::InnerResponse<R> {
-    region(ui, salt, size, Layout::top_down(Align::LEFT), |ui| {
-        // The caption and body already include their own geometry. egui's
-        // default 6 px item spacing would push the body below the group.
-        ui.spacing_mut().item_spacing.y = 0.0;
+) -> R {
+    region(ui, salt, size, Layout::left_to_right(Align::Min), |ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
         let rect = ui.max_rect();
         let painter = ui.painter();
-        // Raised deck: clearly lighter than the panel canvas it sits on.
         painter.rect_filled(
-            rect,
+            rect.translate(egui::vec2(0.0, 1.0)),
             theme::CORNER,
-            theme::mix(theme::BG_PANEL, theme::BG_RAISED, 0.25),
+            Color32::from_black_alpha(45),
         );
+        painter.rect_filled(rect, theme::CORNER, theme::BG_DECK);
         painter.rect_stroke(rect, theme::CORNER, theme::HAIRLINE, StrokeKind::Inside);
-        let inner_w = (size.x - 12.0).max(1.0);
-        ui.allocate_ui_with_layout(
-            egui::vec2(inner_w, 12.0),
-            Layout::left_to_right(Align::Center),
-            |ui| {
-                ui.add_space(6.0);
-                // Caption sits one step above the body controls: a legible
-                // muted semibold instead of a faint micro-label, inside the
-                // same fixed 12 px band so group geometry never shifts.
-                ui.label(
-                    RichText::new(caption)
-                        .size(9.5)
-                        .strong()
-                        .variation("wght", 600.0)
-                        .extra_letter_spacing(0.4)
-                        .color(theme::MUTED),
-                );
-                fill(ui);
-            },
+        // A one-pixel highlight along the top edge lifts the deck off the
+        // panel canvas without adding a second border.
+        painter.line_segment(
+            [
+                Pos2::new(rect.left() + 1.0, rect.top() + 1.0),
+                Pos2::new(rect.right() - 1.0, rect.top() + 1.0),
+            ],
+            Stroke::new(1.0, Color32::from_white_alpha(11)),
         );
-        let result = ui
-            .allocate_ui_with_layout(
-                egui::vec2(inner_w, (size.y - 12.0).max(24.0)),
-                Layout::left_to_right(Align::Center),
-                |ui| {
-                    ui.add_space(6.0);
-                    add(ui)
-                },
-            )
-            .inner;
+        let result = add(ui);
         fill(ui);
         result
     })
+    .inner
+}
+
+/// One labeled segment of a [`deck`]: 14 px caption band above the controls,
+/// sized exactly so neighboring segments never shift.
+pub fn deck_segment<R>(
+    ui: &mut Ui,
+    salt: impl egui::AsIdSalt,
+    caption: &str,
+    width: f32,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let height = ui.available_height();
+    region(
+        ui,
+        salt,
+        egui::vec2(width, height),
+        Layout::top_down(Align::LEFT),
+        |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.allocate_ui_with_layout(
+                egui::vec2(width, 14.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new(caption)
+                            .size(10.0)
+                            .strong()
+                            .variation("wght", 600.0)
+                            .extra_letter_spacing(0.6)
+                            .color(theme::FAINT),
+                    );
+                    fill(ui);
+                },
+            );
+            let result = ui.allocate_ui_with_layout(
+                egui::vec2((width - 20.0).max(24.0), (height - 14.0).max(24.0)),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.add_space(10.0);
+                    add(ui)
+                },
+            );
+            fill(ui);
+            result.inner
+        },
+    )
+    .inner
+}
+
+/// Interior hairline between deck segments.
+pub fn deck_separator(ui: &mut Ui) {
+    let height = ui.available_height();
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(1.0, height), Sense::hover());
+    ui.painter().line_segment(
+        [
+            Pos2::new(rect.center().x, rect.top() + 6.0),
+            Pos2::new(rect.center().x, rect.bottom() - 6.0),
+        ],
+        theme::HAIRLINE,
+    );
+}
+
+/// Inset status pill: a semantic dot plus a short monospace readout. Used for
+/// the audio-engine state in the unified header.
+pub fn status_pill(ui: &mut Ui, color: Color32, label: &str, tooltip: &str) -> Response {
+    let galley =
+        ui.painter()
+            .layout_no_wrap(label.to_owned(), FontId::monospace(11.0), theme::MUTED);
+    let width = galley.size().x + 30.0;
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 24.0), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, egui::CornerRadius::same(12), theme::BG_INSET);
+    painter.rect_stroke(
+        rect,
+        egui::CornerRadius::same(12),
+        theme::HAIRLINE,
+        StrokeKind::Inside,
+    );
+    painter.circle_filled(Pos2::new(rect.left() + 11.0, rect.center().y), 3.5, color);
+    painter.text(
+        Pos2::new(rect.left() + 20.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::monospace(11.0),
+        theme::MUTED,
+    );
+    response.on_hover_text(tooltip)
+}
+
+/// Secondary action with an accent outline: used for Save while the project
+/// has unsaved changes, so the commit action reads as the next step without
+/// competing with the amber transport fill.
+pub fn action_button_emphasis(ui: &mut Ui, label: &str, tooltip: &str, enabled: bool) -> Response {
+    let font_id = theme::semibold_font(12.5);
+    let galley =
+        ui.painter()
+            .layout_no_wrap(label.to_owned(), font_id.clone(), theme::ACCENT_BRIGHT);
+    let size = egui::vec2(galley.size().x + 34.0, 28.0);
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    let painter = ui.painter();
+    let hovered = enabled && response.hovered();
+    let pressed = enabled && response.is_pointer_button_down_on();
+    let fill = if !enabled {
+        theme::BG_PANEL
+    } else if pressed {
+        theme::ACCENT_FILL
+    } else if hovered {
+        theme::mix(theme::ACCENT_FILL, theme::BG_HOVER, 0.5)
+    } else {
+        theme::BG_RAISED
+    };
+    painter.rect_filled(rect, theme::CORNER, fill);
+    painter.rect_stroke(
+        rect,
+        theme::CORNER,
+        if enabled {
+            Stroke::new(1.0, theme::ACCENT)
+        } else {
+            theme::HAIRLINE
+        },
+        StrokeKind::Inside,
+    );
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        font_id,
+        if enabled {
+            theme::ACCENT_BRIGHT
+        } else {
+            theme::FAINT
+        },
+    );
+    response.on_hover_text(tooltip)
 }
 
 /// Small semantic status light with an explanatory hover target.
@@ -160,9 +288,15 @@ pub enum WindowControl {
     Close,
 }
 
-/// Borderless-window control drawn entirely with vector shapes.
-pub fn window_control(ui: &mut Ui, control: WindowControl, tooltip: &str) -> Response {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(42.0, 36.0), Sense::click());
+/// Borderless-window control drawn entirely with vector shapes. `height`
+/// matches the hosting title band so its hover fill reaches both edges.
+pub fn window_control_sized(
+    ui: &mut Ui,
+    control: WindowControl,
+    height: f32,
+    tooltip: &str,
+) -> Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(42.0, height), Sense::click());
     let painter = ui.painter();
     let hovered = response.hovered();
     let close = control == WindowControl::Close;
@@ -443,6 +577,161 @@ fn readout_paint(
     response
 }
 
+/// Live oscillator shape drawn from the actual instrument parameter. This is
+/// a parameter preview, not an audio-scope: it makes the selected waveform
+/// scannable without inventing meter or analysis data.
+pub fn waveform_preview(ui: &mut Ui, waveform: Waveform, height: f32) -> Response {
+    let width = ui.available_width().max(80.0);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, theme::CORNER, theme::BG_INSET);
+    painter.rect_stroke(rect, theme::CORNER, theme::HAIRLINE, StrokeKind::Inside);
+    let plot = rect.shrink2(egui::vec2(10.0, 8.0));
+    painter.line_segment(
+        [plot.left_center(), plot.right_center()],
+        Stroke::new(1.0, theme::GRID_SUB),
+    );
+    for fraction in [0.25, 0.5, 0.75] {
+        let x = plot.left() + plot.width() * fraction;
+        painter.line_segment(
+            [Pos2::new(x, plot.top()), Pos2::new(x, plot.bottom())],
+            Stroke::new(1.0, theme::GRID_SUB),
+        );
+    }
+    let points: Vec<Pos2> = (0..=128)
+        .map(|index| {
+            let phase = index as f32 / 128.0 * std::f32::consts::TAU * 2.0;
+            let sample = match waveform {
+                Waveform::Sine => phase.sin(),
+                Waveform::Triangle => (phase.sin()).asin() * (2.0 / std::f32::consts::PI),
+                Waveform::Saw => {
+                    let cycle = phase / std::f32::consts::TAU;
+                    2.0 * (cycle - (cycle + 0.5).floor())
+                }
+                Waveform::Square => {
+                    if phase.sin() >= 0.0 {
+                        0.85
+                    } else {
+                        -0.85
+                    }
+                }
+            };
+            Pos2::new(
+                plot.left() + plot.width() * index as f32 / 128.0,
+                plot.center().y - sample * plot.height() * 0.42,
+            )
+        })
+        .collect();
+    painter.add(Shape::line(points, Stroke::new(1.6, theme::SELECT)));
+    response.on_hover_text(format!("{} oscillator shape", waveform.label()))
+}
+
+/// ADSR curve drawn from the same four values edited by the rows below.
+/// Segment widths and sustain height are normalized to the well, so both very
+/// short and very long envelopes remain readable.
+pub fn envelope_preview(
+    ui: &mut Ui,
+    attack: f32,
+    decay: f32,
+    sustain: f32,
+    release: f32,
+    height: f32,
+) -> Response {
+    let width = ui.available_width().max(80.0);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, theme::CORNER, theme::BG_INSET);
+    painter.rect_stroke(rect, theme::CORNER, theme::HAIRLINE, StrokeKind::Inside);
+    let plot = Rect::from_min_max(
+        rect.left_top() + egui::vec2(10.0, 8.0),
+        rect.right_bottom() - egui::vec2(10.0, 18.0),
+    );
+    for fraction in [0.25, 0.5, 0.75] {
+        let y = plot.top() + plot.height() * fraction;
+        painter.line_segment(
+            [Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)],
+            Stroke::new(1.0, theme::GRID_SUB),
+        );
+    }
+    let attack = attack.max(0.001);
+    let decay = decay.max(0.001);
+    let release = release.max(0.001);
+    let sustain = sustain.clamp(0.0, 1.0);
+    let hold = (attack + decay + release) * 0.45;
+    let total = attack + decay + hold + release;
+    let attack_w = plot.width() * attack / total;
+    let decay_w = plot.width() * decay / total;
+    let hold_w = plot.width() * hold / total;
+    let sustain_y = plot.bottom() - plot.height() * sustain;
+    let points = [
+        plot.left_bottom(),
+        Pos2::new(plot.left() + attack_w, plot.top()),
+        Pos2::new(plot.left() + attack_w + decay_w, sustain_y),
+        Pos2::new(plot.left() + attack_w + decay_w + hold_w, sustain_y),
+        plot.right_bottom(),
+    ];
+    // A quiet area fill made from real curve samples; no analysis data.
+    for index in 0..points.len() - 1 {
+        let start = points[index];
+        let end = points[index + 1];
+        let steps = ((end.x - start.x).max(1.0) / 3.0) as usize;
+        for step in 0..steps {
+            let t0 = step as f32 / steps as f32;
+            let t1 = (step + 1) as f32 / steps as f32;
+            let x0 = start.x + (end.x - start.x) * t0;
+            let x1 = start.x + (end.x - start.x) * t1;
+            let y0 = start.y + (end.y - start.y) * t0;
+            let y1 = start.y + (end.y - start.y) * t1;
+            painter.add(Shape::convex_polygon(
+                vec![
+                    Pos2::new(x0, y0),
+                    Pos2::new(x1, y1),
+                    Pos2::new(x1, plot.bottom()),
+                    Pos2::new(x0, plot.bottom()),
+                ],
+                theme::SELECT_FILL_SOFT,
+                Stroke::NONE,
+            ));
+        }
+    }
+    painter.add(Shape::line(
+        points.to_vec(),
+        Stroke::new(1.7, theme::SELECT),
+    ));
+    for point in points.iter().take(points.len() - 1) {
+        painter.circle_filled(*point, 2.2, theme::SELECT);
+    }
+    let labels = [
+        ("A", plot.left(), plot.left() + attack_w),
+        (
+            "D",
+            plot.left() + attack_w,
+            plot.left() + attack_w + decay_w,
+        ),
+        (
+            "S",
+            plot.left() + attack_w + decay_w,
+            plot.left() + attack_w + decay_w + hold_w,
+        ),
+        ("R", plot.left() + attack_w + decay_w + hold_w, plot.right()),
+    ];
+    for (label, left, right) in labels {
+        if right - left >= 8.0 {
+            painter.text(
+                Pos2::new((left + right) * 0.5, rect.bottom() - 7.0),
+                Align2::CENTER_CENTER,
+                label,
+                FontId::monospace(9.0),
+                theme::FAINT,
+            );
+        }
+    }
+    response.on_hover_text(format!(
+        "Envelope · attack {attack:.2}s · decay {decay:.2}s · sustain {:.0}% · release {release:.2}s",
+        sustain * 100.0
+    ))
+}
+
 /// Shared note painting for Arrange and Piano Roll. Track color stays constant;
 /// velocity belongs in the velocity lane rather than changing note identity.
 pub fn paint_note(
@@ -462,6 +751,16 @@ pub fn paint_note(
         Color32::from_black_alpha(75),
     );
     painter.rect_filled(rect, radius, body);
+    if rect.width() > 4.0 && rect.height() > 3.0 {
+        // A quiet edge keeps short Arrange notes and dense Piano Roll chords
+        // readable without increasing their geometry or hiding the grid.
+        painter.rect_stroke(
+            rect,
+            radius,
+            Stroke::new(1.0, theme::mix(fill, theme::BG_INSET, 0.45)),
+            StrokeKind::Inside,
+        );
+    }
     if rect.width() > 10.0 && rect.height() > 7.0 {
         painter.line_segment(
             [
@@ -586,7 +885,8 @@ fn paint_transport_icon(painter: &egui::Painter, icon: TransportIcon, center: Po
 
 /// Fixed-size transport button (32 px tall) with a painted glyph and an
 /// optional text label. Fixed bounds mean Play/Pause never shifts its
-/// neighbors. `engaged` lights the accent border and glyph.
+/// neighbors. Amber fill is reserved for the engaged (playing) state, so the
+/// transport deck is quiet at rest and unmistakable while running.
 pub fn transport_button(
     ui: &mut Ui,
     icon: TransportIcon,
@@ -599,20 +899,19 @@ pub fn transport_button(
     let painter = ui.painter();
     let hovered = response.hovered();
     let pressed = response.is_pointer_button_down_on();
-    let primary = label.is_some() && !engaged;
     let fill = if pressed {
-        if primary {
+        if engaged {
             theme::ACCENT.gamma_multiply(0.82)
         } else {
             theme::BG_ACTIVE
         }
     } else if hovered {
-        if primary {
+        if engaged {
             theme::ACCENT_BRIGHT
         } else {
             theme::BG_HOVER
         }
-    } else if primary {
+    } else if engaged {
         theme::ACCENT
     } else {
         theme::BG_RAISED
@@ -623,13 +922,8 @@ pub fn transport_button(
         Color32::from_black_alpha(55),
     );
     painter.rect_filled(rect, theme::CORNER, fill);
-    if engaged {
-        painter.rect_filled(rect, theme::CORNER, theme::ACCENT_FILL);
-    }
     let border = if engaged {
-        Stroke::new(2.0, theme::ACCENT)
-    } else if primary {
-        Stroke::new(1.0, theme::ACCENT_BRIGHT)
+        Stroke::new(1.5, theme::ACCENT_BRIGHT)
     } else if hovered {
         Stroke::new(1.0, theme::LINE_STRONG)
     } else {
@@ -638,9 +932,18 @@ pub fn transport_button(
     painter.rect_stroke(rect, theme::CORNER, border, StrokeKind::Inside);
 
     let fg = if engaged {
-        theme::ACCENT_BRIGHT
-    } else if primary {
         theme::ACCENT_INK
+    } else if hovered {
+        Color32::WHITE
+    } else {
+        theme::TEXT
+    };
+    // At rest the glyph still carries the transport meaning (amber triangle,
+    // red record dot) while the label stays neutral text.
+    let glyph_fg = if engaged {
+        theme::ACCENT_INK
+    } else if label.is_some() {
+        theme::ACCENT_BRIGHT
     } else if hovered {
         Color32::WHITE
     } else {
@@ -659,7 +962,7 @@ pub fn transport_button(
                 painter,
                 icon,
                 Pos2::new(start_x + icon_w / 2.0, rect.center().y),
-                fg,
+                glyph_fg,
             );
             painter.text(
                 Pos2::new(start_x + icon_w + gap, rect.center().y),
@@ -864,44 +1167,45 @@ pub fn chevron_button(ui: &mut Ui, up: bool, tooltip: &str) -> Response {
     response.on_hover_text(tooltip)
 }
 
-/// Editor navigation strip rendered as rounded pills. Returns the index of a
-/// clicked tab. The active pill carries a strong sky-blue fill with dark ink
-/// text; inactive pills stay quiet and muted until hovered. Pills fill the
-/// height of the strip they live in (within sane bounds) so the bar reads as
-/// one continuous navigation control.
+/// Editor navigation strip rendered as a quiet segmented control. The active
+/// tab uses the same deep selection surface as editors, with a sky-blue edge
+/// instead of a saturated pill, so navigation does not overpower the workspace.
 pub fn tab_strip(ui: &mut Ui, tabs: &[&str], current: usize) -> Option<usize> {
     let mut clicked = None;
-    // horizontal_top pins the pills to the top of the strip rather than
+    // horizontal_top pins the tabs to the top of the strip rather than
     // letting a centered horizontal row float inside tall parents.
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
-        let pill_h = ui.available_height().clamp(28.0, 40.0);
-        let pill_radius = egui::CornerRadius::same((pill_h * 0.5).round() as u8);
+        let tab_h = (ui.available_height() - 10.0).clamp(28.0, 32.0);
         for (index, label) in tabs.iter().enumerate() {
             ui.push_id(index, |ui| {
                 let active = index == current;
                 let font_id = if active {
-                    theme::semibold_font(13.0)
+                    theme::semibold_font(12.5)
                 } else {
-                    FontId::proportional(13.0)
+                    FontId::proportional(12.5)
                 };
                 let galley =
                     ui.painter()
                         .layout_no_wrap((*label).to_owned(), font_id.clone(), theme::TEXT);
-                let size = egui::vec2(galley.size().x + 30.0, pill_h);
+                let size = egui::vec2(galley.size().x + 26.0, tab_h);
                 let (rect, response) = ui.allocate_exact_size(size, Sense::click());
                 let painter = ui.painter();
                 let hovered = response.hovered();
 
                 if active {
-                    painter.rect_filled(rect, pill_radius, theme::SELECT);
+                    painter.rect_filled(rect, theme::CORNER, theme::SELECT_FILL);
+                    painter.rect_stroke(
+                        rect,
+                        theme::CORNER,
+                        Stroke::new(1.0, theme::SELECT),
+                        StrokeKind::Inside,
+                    );
                 } else if hovered {
-                    painter.rect_filled(rect, pill_radius, theme::BG_HOVER);
+                    painter.rect_filled(rect, theme::CORNER, theme::BG_HOVER);
                 }
 
-                let text_color = if active {
-                    theme::SELECT_INK
-                } else if hovered {
+                let text_color = if active || hovered {
                     theme::TEXT
                 } else {
                     theme::MUTED
@@ -913,6 +1217,16 @@ pub fn tab_strip(ui: &mut Ui, tabs: &[&str], current: usize) -> Option<usize> {
                     font_id,
                     text_color,
                 );
+                if active {
+                    painter.rect_filled(
+                        Rect::from_min_size(
+                            Pos2::new(rect.left() + 8.0, rect.bottom() - 2.0),
+                            egui::vec2((rect.width() - 16.0).max(1.0), 2.0),
+                        ),
+                        1.0,
+                        theme::SELECT,
+                    );
+                }
                 if response.clicked() {
                     clicked = Some(index);
                 }
@@ -1342,16 +1656,18 @@ pub fn meter_fraction(gain: f32) -> f32 {
     ((db + 60.0) / 60.0).clamp(0.0, 1.0)
 }
 
-/// Segmented dBFS meter with peak indication. Green sits below −6 dB, amber
-/// covers −6…−3 dB, and red marks hotter signals. Peak uses the same scale.
-pub fn meter(ui: &mut Ui, level: f32, peak: f32, size: Vec2) -> Response {
-    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-    let painter = ui.painter();
+/// Paint one segmented dBFS meter into an existing rectangle. Green sits
+/// below −6 dB, amber covers −6…−3 dB, and red marks hotter signals.
+fn paint_meter(painter: &egui::Painter, rect: Rect, level: f32, peak: f32) {
     painter.rect_filled(rect, theme::CORNER, theme::BG_INSET);
     painter.rect_stroke(rect, theme::CORNER, theme::HAIRLINE, StrokeKind::Inside);
 
-    let vertical = size.y > size.x;
-    let long_axis = if vertical { size.y } else { size.x };
+    let vertical = rect.height() > rect.width();
+    let long_axis = if vertical {
+        rect.height()
+    } else {
+        rect.width()
+    };
     let segments: usize = (long_axis / 5.0).clamp(8.0, 32.0) as usize;
     let gap = 1.0;
     let inner = rect.shrink(2.0);
@@ -1413,6 +1729,63 @@ pub fn meter(ui: &mut Ui, level: f32, peak: f32, size: Vec2) -> Response {
                 Stroke::new(2.0, theme::TEXT),
             );
         }
+    }
+}
+
+/// Segmented dBFS meter with peak indication.
+pub fn meter(ui: &mut Ui, level: f32, peak: f32, size: Vec2) -> Response {
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    paint_meter(ui.painter(), rect, level, peak);
+    response
+}
+
+/// Compact left/right stereo meter pair. The clip LED contains an exclamation
+/// mark as well as color, so clipping is not communicated by hue alone.
+pub fn stereo_meter(
+    ui: &mut Ui,
+    left_level: f32,
+    left_peak: f32,
+    right_level: f32,
+    right_peak: f32,
+    size: Vec2,
+    clipped: bool,
+) -> Response {
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let painter = ui.painter();
+    painter.rect_filled(rect, theme::CORNER, theme::BG_INSET);
+    painter.rect_stroke(rect, theme::CORNER, theme::HAIRLINE, StrokeKind::Inside);
+
+    let inner = rect.shrink(2.0);
+    let gap = 2.0;
+    let channel_w = ((inner.width() - gap) * 0.5).max(1.0);
+    let left_rect = Rect::from_min_max(
+        inner.left_top(),
+        Pos2::new(inner.left() + channel_w, inner.bottom()),
+    );
+    let right_rect = Rect::from_min_max(
+        Pos2::new(inner.left() + channel_w + gap, inner.top()),
+        Pos2::new(inner.right(), inner.bottom()),
+    );
+    paint_meter(painter, left_rect, left_level, left_peak);
+    paint_meter(painter, right_rect, right_level, right_peak);
+
+    if clipped {
+        painter.rect_stroke(
+            rect,
+            theme::CORNER,
+            Stroke::new(1.5, theme::WARNING),
+            StrokeKind::Inside,
+        );
+        let led_radius = (rect.height() * 0.18).clamp(2.5, 5.0);
+        let led = Pos2::new(rect.center().x, rect.top() + led_radius + 2.0);
+        painter.circle_filled(led, led_radius, theme::WARNING);
+        painter.text(
+            led,
+            Align2::CENTER_CENTER,
+            "!",
+            FontId::monospace((led_radius * 1.8).clamp(7.0, 9.0)),
+            theme::BG_INSET,
+        );
     }
     response
 }

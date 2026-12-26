@@ -5,6 +5,7 @@ mod agents;
 mod app;
 mod audio;
 mod audio_input;
+mod meter;
 mod midi;
 mod recording;
 mod theme;

@@ -97,6 +97,10 @@ pub struct RenderEngine {
     next_serial: u64,
     track_states: HashMap<TrackId, TrackState>,
     track_buffers: Vec<Vec<Stereo>>,
+    /// Peak contribution of each track since the current meter window began.
+    /// Indexed like `project.tracks`; IDs are published by the app alongside
+    /// these values so track reordering cannot misattribute a meter.
+    track_peaks: Vec<Stereo>,
     master: MasterBus,
     last_block_end: Option<f64>,
     peak: f32,
@@ -111,6 +115,7 @@ impl RenderEngine {
             next_serial: 1,
             track_states: HashMap::new(),
             track_buffers: Vec::new(),
+            track_peaks: Vec::new(),
             master: MasterBus::new(),
             last_block_end: None,
             peak: 0.0,
@@ -128,6 +133,7 @@ impl RenderEngine {
         for buffer in &mut self.track_buffers {
             buffer.resize(block_frames.max(1), [0.0; 2]);
         }
+        self.track_peaks.resize(project.tracks.len(), [0.0; 2]);
         for track in &project.tracks {
             self.track_states
                 .entry(track.id)
@@ -137,13 +143,31 @@ impl RenderEngine {
 
     /// Clears voices and effect tails, for example after a seek or loop wrap.
     pub fn reset(&mut self) {
+        self.reset_dsp();
+        self.reset_meter();
+    }
+
+    fn reset_dsp(&mut self) {
         self.voices.clear();
         for state in self.track_states.values_mut() {
             state.reset();
         }
         self.master.reset();
         self.last_block_end = None;
+    }
+
+    /// Start a new meter window without clearing voices or effect tails.
+    /// The realtime callback calls this once per device buffer, then reads
+    /// the accumulated master and per-track peaks after rendering it.
+    pub fn reset_meter(&mut self) {
         self.peak = 0.0;
+        self.track_peaks.fill([0.0; 2]);
+    }
+
+    /// Reset DSP state at a realtime discontinuity while preserving peaks
+    /// already accumulated for the current device buffer.
+    pub fn reset_preserving_meter(&mut self) {
+        self.reset_dsp();
     }
 
     pub fn active_voices(&self) -> usize {
@@ -152,6 +176,12 @@ impl RenderEngine {
 
     pub fn peak(&self) -> f32 {
         self.peak
+    }
+
+    /// Post-effects, post-fader, post-pan peak contribution for each track,
+    /// indexed like `project.tracks`.
+    pub fn track_peaks(&self) -> &[Stereo] {
+        &self.track_peaks
     }
 
     /// Renders the sequencer for one block. `start_beat` must advance by exactly
@@ -163,6 +193,29 @@ impl RenderEngine {
         frames: usize,
         output: &mut [Stereo],
     ) {
+        self.render_block_inner(project, start_beat, frames, output, false);
+    }
+
+    /// Realtime variant that preserves meter peaks accumulated earlier in the
+    /// same device buffer across a seek or loop-wrap DSP reset.
+    pub fn render_block_realtime(
+        &mut self,
+        project: &Project,
+        start_beat: f64,
+        frames: usize,
+        output: &mut [Stereo],
+    ) {
+        self.render_block_inner(project, start_beat, frames, output, true);
+    }
+
+    fn render_block_inner(
+        &mut self,
+        project: &Project,
+        start_beat: f64,
+        frames: usize,
+        output: &mut [Stereo],
+        preserve_meter: bool,
+    ) {
         let frames = frames.min(output.len());
         let beats_per_frame = f64::from(project.tempo.max(1.0)) / (60.0 * self.sample_rate as f64);
         let end_beat = start_beat + frames as f64 * beats_per_frame;
@@ -170,7 +223,11 @@ impl RenderEngine {
             .last_block_end
             .is_none_or(|expected| (expected - start_beat).abs() > 0.000_001);
         if discontinuous {
-            self.reset();
+            if preserve_meter {
+                self.reset_preserving_meter();
+            } else {
+                self.reset();
+            }
         }
         self.prepare(project, frames.max(RENDER_BLOCK_FRAMES));
         self.render_internal(project, start_beat, frames, output, true);
@@ -394,12 +451,17 @@ impl RenderEngine {
         schedule: bool,
     ) {
         output.fill([0.0; 2]);
-        if frames == 0 || project.tracks.is_empty() {
+        if frames == 0 {
+            return;
+        }
+        if project.tracks.is_empty() {
             self.peak = 0.0;
+            self.track_peaks.clear();
             return;
         }
         self.track_buffers
             .resize_with(project.tracks.len(), Vec::new);
+        self.track_peaks.resize(project.tracks.len(), [0.0; 2]);
         for buffer in &mut self.track_buffers {
             buffer.resize(frames, [0.0; 2]);
             buffer.fill([0.0; 2]);
@@ -510,11 +572,13 @@ impl RenderEngine {
 
     fn mix_project(&mut self, project: &Project, frames: usize, output: &mut [Stereo]) {
         let any_solo = project.tracks.iter().any(|track| track.solo);
-        self.peak = 0.0;
         for (frame, output_frame) in output.iter_mut().enumerate().take(frames) {
             let mut mix = [0.0; 2];
             for (track_index, track) in project.tracks.iter().enumerate() {
                 if track.mute || (any_solo && !track.solo) {
+                    if let Some(peaks) = self.track_peaks.get_mut(track_index) {
+                        *peaks = [0.0; 2];
+                    }
                     continue;
                 }
                 let input = self.track_buffers[track_index][frame];
@@ -547,8 +611,16 @@ impl RenderEngine {
                 );
                 let angle = (track.pan.clamp(-1.0, 1.0) + 1.0) * PI * 0.25;
                 let volume = track.volume.clamp(0.0, 1.5);
-                mix[0] += reverberated[0] * angle.cos() * volume;
-                mix[1] += reverberated[1] * angle.sin() * volume;
+                let panned = [
+                    reverberated[0] * angle.cos() * volume,
+                    reverberated[1] * angle.sin() * volume,
+                ];
+                if let Some(peaks) = self.track_peaks.get_mut(track_index) {
+                    peaks[0] = peaks[0].max(panned[0].abs());
+                    peaks[1] = peaks[1].max(panned[1].abs());
+                }
+                mix[0] += panned[0];
+                mix[1] += panned[1];
             }
             let sample = self
                 .master
@@ -808,6 +880,65 @@ mod tests {
         engine.render_live_block(&project, 256, &mut output);
         assert!(engine.peak() > 0.0001, "candidate preview was silent");
         assert_eq!(project, original, "preview mutated the saved project");
+    }
+
+    #[test]
+    fn track_meter_is_post_fader_and_stereo() {
+        let mut project = tiny_project();
+        let track_id = project.tracks[0].id;
+        {
+            let track = project.track_mut(track_id).unwrap();
+            track.volume = 0.5;
+            track.pan = 1.0;
+            track.effects.reverb_mix = 0.0;
+            track.effects.delay_mix = 0.0;
+        }
+        project.master_volume = 1.0;
+        project.master_limiter = false;
+        let mut engine = RenderEngine::new(8_000);
+        engine.handle_live_event(
+            &project,
+            LiveEvent::NoteOn {
+                track_id,
+                pitch: 64,
+                velocity: 0.9,
+            },
+        );
+        let mut output = vec![[0.0; 2]; 256];
+        engine.render_live_block(&project, 256, &mut output);
+
+        let peaks = engine.track_peaks();
+        assert_eq!(peaks.len(), 1);
+        assert!(peaks[0][1] > 0.0001, "right channel did not meter");
+        assert!(
+            peaks[0][0] < peaks[0][1] * 0.001,
+            "hard-right pan leaked into the left meter: {peaks:?}"
+        );
+
+        project.track_mut(track_id).unwrap().volume = 0.0;
+        engine.reset_meter();
+        engine.render_live_block(&project, 256, &mut output);
+        assert_eq!(engine.track_peaks()[0], [0.0; 2]);
+    }
+
+    #[test]
+    fn muted_track_has_no_meter_or_master_peak() {
+        let mut project = tiny_project();
+        let track_id = project.tracks[0].id;
+        project.track_mut(track_id).unwrap().mute = true;
+        let mut engine = RenderEngine::new(8_000);
+        engine.handle_live_event(
+            &project,
+            LiveEvent::NoteOn {
+                track_id,
+                pitch: 64,
+                velocity: 0.9,
+            },
+        );
+        let mut output = vec![[0.0; 2]; 256];
+        engine.render_live_block(&project, 256, &mut output);
+        assert_eq!(engine.track_peaks()[0], [0.0; 2]);
+        assert_eq!(engine.peak(), 0.0);
     }
 
     #[test]

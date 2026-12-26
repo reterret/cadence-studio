@@ -52,8 +52,10 @@ load project snapshot
   → render voices into per-track buffers
   → track drive → ping-pong delay → reverb → volume/pan
   → sum tracks → DC blocker → master volume/limiter
-  → publish peak meter and convert to the device sample format
+  → publish master and per-track L/R meter peaks → convert to the device sample format
 ```
+
+`RenderEngine` accumulates post-effects, post-fader, post-pan peak contribution for each track across the current device buffer, preserving those peaks across loop-wrap DSP resets. The audio callback publishes them through an `ArcSwap<MeterBank>`: the UI thread grows the bank when a project gains tracks, while the callback only loads the current bank and writes atomics. The UI applies display release, peak hold, and click-to-reset clip latches independently for each channel. No meter values are synthesized in the interface.
 
 Note events are applied at exact frame offsets inside a block. A discontinuity between the expected and actual start beat is treated as a seek. While paused, `render_live_block` renders held voices and effect tails without reading the arrangement or advancing the playhead.
 

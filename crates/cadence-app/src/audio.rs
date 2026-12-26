@@ -1,4 +1,5 @@
 use crate::audio_input::RealtimeIo;
+use crate::meter::MeterBank;
 use crate::midi::{AudioInput, RecordEvent, TakeStopReason};
 use crate::transport::Transport;
 use arc_swap::ArcSwap;
@@ -8,14 +9,14 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample};
 use crossbeam_queue::ArrayQueue;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Receiver;
 
 pub fn start_output(
     project: Arc<ArcSwap<Project>>,
     transport: Arc<Transport>,
     live_rx: Receiver<LiveEvent>,
-    meter: Arc<AtomicU32>,
+    meters: Arc<ArcSwap<MeterBank>>,
     input_queue: Arc<ArrayQueue<AudioInput>>,
     record_queue: Arc<ArrayQueue<RecordEvent>>,
     record_overflow: Arc<AtomicBool>,
@@ -41,7 +42,7 @@ pub fn start_output(
             project,
             transport,
             live_rx,
-            meter,
+            meters,
             input_queue,
             record_queue,
             record_overflow,
@@ -53,7 +54,7 @@ pub fn start_output(
             project,
             transport,
             live_rx,
-            meter,
+            meters,
             input_queue,
             record_queue,
             record_overflow,
@@ -65,7 +66,7 @@ pub fn start_output(
             project,
             transport,
             live_rx,
-            meter,
+            meters,
             input_queue,
             record_queue,
             record_overflow,
@@ -77,7 +78,7 @@ pub fn start_output(
             project,
             transport,
             live_rx,
-            meter,
+            meters,
             input_queue,
             record_queue,
             record_overflow,
@@ -98,7 +99,7 @@ fn build_stream<T>(
     project: Arc<ArcSwap<Project>>,
     transport: Arc<Transport>,
     live_rx: Receiver<LiveEvent>,
-    meter: Arc<AtomicU32>,
+    meters: Arc<ArcSwap<MeterBank>>,
     input_queue: Arc<ArrayQueue<AudioInput>>,
     record_queue: Arc<ArrayQueue<RecordEvent>>,
     record_overflow: Arc<AtomicBool>,
@@ -126,7 +127,9 @@ where
                     &mut last_epoch,
                     &mut io,
                 );
-                meter.store(engine.peak().to_bits(), Ordering::Release);
+                meters
+                    .load()
+                    .publish(engine.peak(), &snapshot, engine.track_peaks());
                 for (frame, output) in data.chunks_mut(channels).enumerate() {
                     let stereo = scratch[frame];
                     for (channel, sample) in output.iter_mut().enumerate() {
@@ -159,9 +162,10 @@ fn render_realtime(
     io: &mut RealtimeIo,
 ) {
     output.fill([0.0; 2]);
+    engine.reset_meter();
     let mut epoch = transport.epoch();
     if *last_epoch != epoch {
-        engine.reset();
+        engine.reset_preserving_meter();
         engine.prepare(project, 1_024);
         *last_epoch = epoch;
     }
@@ -195,7 +199,7 @@ fn render_realtime(
         if loop_enabled && (start < project.loop_start || start >= project.loop_end) {
             if transport.wrap_position(start, project.loop_start, epoch) {
                 io.finish_take(engine, project, TakeStopReason::Loop, project.loop_end);
-                engine.reset();
+                engine.reset_preserving_meter();
                 epoch = transport.epoch();
                 *last_epoch = epoch;
                 continue;
@@ -209,7 +213,7 @@ fn render_realtime(
             if frames_to_end <= 0.0 {
                 if transport.wrap_position(start, project.loop_start, epoch) {
                     io.finish_take(engine, project, TakeStopReason::Loop, project.loop_end);
-                    engine.reset();
+                    engine.reset_preserving_meter();
                     epoch = transport.epoch();
                     *last_epoch = epoch;
                     continue;
@@ -219,13 +223,13 @@ fn render_realtime(
             frames = frames.min(frames_to_end as usize).max(1);
         }
 
-        engine.render_block(project, start, frames, &mut output[offset..offset + frames]);
+        engine.render_block_realtime(project, start, frames, &mut output[offset..offset + frames]);
         offset += frames;
         let end = start + frames as f64 * beats_per_frame;
         if loop_enabled && project.loop_end - end <= beats_per_frame * 0.001 {
             if transport.wrap_position(start, project.loop_start, epoch) {
                 io.finish_take(engine, project, TakeStopReason::Loop, project.loop_end);
-                engine.reset();
+                engine.reset_preserving_meter();
                 epoch = transport.epoch();
                 *last_epoch = epoch;
             } else {

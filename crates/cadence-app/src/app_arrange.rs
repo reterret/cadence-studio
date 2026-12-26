@@ -28,10 +28,11 @@ impl CadenceApp {
                 Layout::left_to_right(Align::Center),
                 |ui| {
                     let rect = ui.max_rect();
-                    ui.painter().rect_filled(rect, 0.0, theme::BG_APP);
+                    ui.painter().rect_filled(rect, 0.0, theme::BG_PANEL);
                     ui.painter()
                         .line_segment([rect.left_bottom(), rect.right_bottom()], theme::HAIRLINE);
                     ui.spacing_mut().item_spacing.x = 10.0;
+                    ui.add_space(12.0);
                     ui.label(theme::panel_title("Arrange"));
                     widgets::vsep(ui);
                     // Short contextual hint; the full gesture reference stays
@@ -45,7 +46,7 @@ impl CadenceApp {
                         "Double-click lane: add · drag: move · right edge or Alt-drag: resize · right-click: delete · ruler: seek / loop handles",
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.add_space(8.0);
+                        ui.add_space(12.0);
                         ui.label(theme::readout_text(
                             format!("{:.0}", self.pixels_per_beat),
                             11.0,
@@ -146,6 +147,7 @@ impl CadenceApp {
                 ui.painter()
                     .line_segment([rect.left_bottom(), rect.right_bottom()], theme::HAIRLINE);
                 ui.spacing_mut().item_spacing.x = 6.0;
+                ui.add_space(12.0);
                 ui.label(theme::section_text("Tracks"));
                 ui.label(theme::readout_text(
                     format!("{}", self.project.tracks.len()),
@@ -153,10 +155,11 @@ impl CadenceApp {
                     theme::FAINT,
                 ));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_space(8.0);
                     if widgets::tool_button(
                         ui,
                         "+ Track",
-                        "Open the instrument library and add a factory or custom instrument",
+                        "Open the instrument library (Ctrl/Cmd+L) and add a factory or custom instrument",
                     )
                     .clicked()
                     {
@@ -254,6 +257,15 @@ impl CadenceApp {
         let track_id = track.id;
         let selected = self.selected_track == Some(track_id);
         let color = theme::track_color(track.color);
+        let meter_state = self
+            .track_meters
+            .get(&track_id)
+            .copied()
+            .unwrap_or_default();
+        let meter_clipped = meter_state
+            .channels
+            .iter()
+            .any(|channel| channel.clip_latched);
         let width = ui.available_width();
         let (row_rect, row_response) =
             ui.allocate_exact_size(egui::vec2(width, row_h), Sense::click());
@@ -362,7 +374,8 @@ impl CadenceApp {
             },
         );
 
-        // Instrument metadata row (click selects the row).
+        // Instrument metadata and a compact live stereo meter share one row;
+        // the meter never changes the fixed header/lane geometry.
         let inst_w = child.available_width();
         widgets::region(
             &mut child,
@@ -370,18 +383,48 @@ impl CadenceApp {
             egui::vec2(inst_w, inst_h),
             Layout::left_to_right(Align::Center),
             |ui| {
-                let response = ui.add(
-                    egui::Label::new(
-                        RichText::new(&track.instrument.name)
-                            .size(12.0)
-                            .color(theme::FAINT),
-                    )
-                    .sense(Sense::click()),
+                let meter_w = 42.0;
+                let label_w = (inst_w - meter_w - 6.0).max(40.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(label_w, inst_h),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        let response = ui.add(
+                            egui::Label::new(
+                                RichText::new(&track.instrument.name)
+                                    .size(12.0)
+                                    .color(theme::FAINT),
+                            )
+                            .truncate()
+                            .sense(Sense::click()),
+                        );
+                        if response.clicked() {
+                            self.selected_track = Some(track_id);
+                            self.clear_note_selection();
+                        }
+                    },
                 );
-                if response.clicked() {
-                    self.selected_track = Some(track_id);
-                    self.clear_note_selection();
+                let left = meter_state.channels[0];
+                let right = meter_state.channels[1];
+                let meter_response = widgets::stereo_meter(
+                    ui,
+                    left.display,
+                    left.peak,
+                    right.display,
+                    right.peak,
+                    egui::vec2(meter_w, inst_h),
+                    meter_clipped,
+                );
+                if meter_response.clicked() {
+                    self.reset_track_meter_peak(track_id);
                 }
+                meter_response.on_hover_text(format!(
+                    "{} L / {} R · peaks {} / {}\nLive post-fader stereo · click to reset peaks and clip",
+                    theme::format_db(left.display),
+                    theme::format_db(right.display),
+                    theme::format_db(left.peak),
+                    theme::format_db(right.peak),
+                ));
                 widgets::fill(ui);
             },
         );
@@ -728,6 +771,16 @@ impl CadenceApp {
                     if self.selected_track == Some(track.id) {
                         painter.rect_filled(lane, 0.0, theme::SELECT_FILL_SOFT);
                     }
+                    let rail = Rect::from_min_max(
+                        lane.left_top(),
+                        Pos2::new(lane.left() + 3.0, lane.bottom()),
+                    );
+                    painter.rect_filled(
+                        rail,
+                        0.0,
+                        theme::track_color(track.color)
+                            .gamma_multiply(if selected { 0.90 } else { 0.50 }),
+                    );
                     painter
                         .line_segment([lane.left_bottom(), lane.right_bottom()], theme::HAIRLINE);
                 }
@@ -1111,6 +1164,7 @@ impl CadenceApp {
                 let rect = ui.max_rect();
                 ui.painter().rect_filled(rect, 0.0, theme::BG_PANEL);
                 ui.spacing_mut().item_spacing.x = 8.0;
+                ui.add_space(10.0);
                 let tabs = DockTab::ALL.map(|tab| tab.label());
                 let current = DockTab::ALL
                     .iter()
@@ -1121,6 +1175,7 @@ impl CadenceApp {
                     self.note_drag = None;
                     self.box_select = None;
                     self.roll_reveal_note = None;
+                    self.midi_scroll = 0.0;
                     self.dock_open = true;
                     if self.dock_tab == DockTab::Agents {
                         self.dock_height = self.dock_height.max(300.0);
@@ -1129,6 +1184,7 @@ impl CadenceApp {
                 // Keep navigation explicit: Focus expands the active editor;
                 // Arrange restores the previous split layout and scroll state.
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_space(10.0);
                     if widgets::small_button(
                         ui,
                         if self.dock_focus {
@@ -1162,6 +1218,11 @@ impl CadenceApp {
                         if !collapsed {
                             self.dock_focus = false;
                         }
+                    }
+                    if width >= 900.0 {
+                        widgets::vsep(ui);
+                        ui.label(theme::readout_text("Ctrl/Cmd+1–5", 10.0, theme::FAINT))
+                            .on_hover_text("Switch dock panels: 1 Piano Roll · 2 Instrument · 3 Mixer · 4 MIDI · 5 Agents");
                     }
                 });
                 widgets::fill(ui);

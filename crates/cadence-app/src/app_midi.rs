@@ -425,8 +425,21 @@ impl CadenceApp {
         let recording = self.midi_take_active();
         let connected = self.midi_connection.is_some();
         let dense = ui.available_height() < 370.0;
-        egui::ScrollArea::vertical()
+        let width = ui.available_width();
+        let content_w = width.min(1_000.0);
+        let content_h = ui.available_height();
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.add_space((width - content_w) * 0.5);
+            widgets::region(
+                ui,
+                "midi_panel_region",
+                egui::vec2(content_w, content_h),
+                Layout::top_down(Align::LEFT),
+                |ui| {
+        let out = egui::ScrollArea::vertical()
             .id_salt("midi_panel_scroll")
+            .vertical_scroll_offset(self.midi_scroll)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 egui::Frame::new()
@@ -458,9 +471,7 @@ impl CadenceApp {
                 if let Some(error) = &self.midi_error {
                     ui.label(RichText::new(error).size(11.5).color(theme::WARNING));
                 }
-                ui.separator();
-
-                ui.label(theme::section_text("1 · INPUT DEVICE"));
+                midi_section_header(ui, "1", "Input device");
                 let selected_name = self
                     .midi_selected_port
                     .as_ref()
@@ -518,9 +529,7 @@ impl CadenceApp {
                             .color(theme::FAINT),
                     );
                 }
-                ui.separator();
-
-                ui.label(theme::section_text("2 · INPUT ROUTE"));
+                midi_section_header(ui, "2", "Input route");
                 let track_name = self
                     .record_session
                     .as_ref()
@@ -582,9 +591,7 @@ impl CadenceApp {
                             .color(theme::FAINT),
                     );
                 }
-                ui.separator();
-
-                ui.label(theme::section_text("3 · RECORD"));
+                midi_section_header(ui, "3", "Record");
                 ui.horizontal(|ui| {
                     let quantize = widgets::toggle(
                         ui,
@@ -629,8 +636,7 @@ impl CadenceApp {
                             .color(theme::MUTED),
                     );
                 }
-                ui.separator();
-                ui.label(theme::section_text("HOW IT WORKS"));
+                midi_section_header(ui, "?", "How it works");
                 ui.label(
                     RichText::new(
                         "• Notes audition while paused; recording starts the transport.\n• Note starts/ends are timestamped at audio-segment resolution, then quantized on commit.\n• Sustain (CC64), retrigger, All Notes Off and All Sound Off are handled.\n• Stop, Pause and Seek close held notes before moving the playhead.\n• The first loop wrap ends the take. One Ctrl+Z undoes the whole committed take.\n• Use Refresh after hot-plugging. This is not sample-accurate MIDI timing.",
@@ -640,7 +646,58 @@ impl CadenceApp {
                 );
                     });
             });
+        self.midi_scroll = out.state.clamped_offset().y;
+                });
+            });
     }
+}
+
+/// Shared numbered section band for the MIDI panel. It gives device, routing,
+/// recording, and reference content the same hierarchy as the other docks
+/// without changing any of their controls or scroll geometry.
+fn midi_section_header(ui: &mut egui::Ui, number: &str, title: &str) {
+    let width = ui.available_width().max(120.0);
+    ui.push_id(("midi_section", number, title), |ui| {
+        ui.allocate_ui_with_layout(
+            egui::vec2(width, 30.0),
+            egui::Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let rect = ui.max_rect();
+                let painter = ui.painter().clone();
+                painter.rect_filled(
+                    rect,
+                    theme::CORNER,
+                    theme::mix(theme::BG_PANEL, theme::BG_RAISED, 0.35),
+                );
+                painter.rect_stroke(
+                    rect,
+                    theme::CORNER,
+                    theme::HAIRLINE,
+                    egui::StrokeKind::Inside,
+                );
+                ui.add_space(8.0);
+                let (badge, _) =
+                    ui.allocate_exact_size(egui::vec2(20.0, 18.0), egui::Sense::hover());
+                painter.rect_filled(badge, 4.0, theme::SELECT_FILL);
+                painter.text(
+                    badge.center(),
+                    egui::Align2::CENTER_CENTER,
+                    number,
+                    egui::FontId::monospace(10.0),
+                    theme::SELECT,
+                );
+                ui.label(
+                    RichText::new(title)
+                        .size(12.0)
+                        .strong()
+                        .variation("wght", 600.0)
+                        .color(theme::TEXT),
+                );
+                widgets::fill(ui);
+            },
+        );
+    });
 }
 
 fn project_after_take(

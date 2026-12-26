@@ -4,23 +4,22 @@ Cadence uses a custom deep-navy/graphite workspace rather than stock egui chrome
 
 The desktop shell is custom:
 
-- A borderless **36 px title bar** with a quiet branded drag region, double-click maximize/restore, and vector window controls.
-- A **40 px project command bar** containing the editable project name, dirty indicator, New/Open/Save, Export/Undo/Redo or compact **More**, audio health, and Help.
+- A unified borderless **48 px header** with the brand, editable project name, dirty indicator, New/Open/Save, Export/Undo/Redo or compact **More**, audio health, Help, a quiet drag band, double-click maximize/restore, and full-height vector window controls.
 - A bottom-right resize grip and generated 64×64 RGBA application icon.
 - Bundled **Inter Variable** and **JetBrains Mono Variable** fonts with real weight axes and preserved OFL notices.
 - Custom buttons, Record control, sliders, transport controls, tabs, toggles, notes, grids, faders, pan controls, meters, and window controls.
 
 ## Workspace and action hierarchy
 
-- **Fixed chrome:** 36 px title bar, 40 px project command bar, 64 px transport, and 24 px status bar. Secondary file actions move into **More** at compact widths. Export is secondary to Play; Record has a persistent red identity and a compact icon-only form.
-- **Persistent Arrange:** track headers and lanes share row geometry and vertical scroll. The ruler is frozen vertically and headers horizontally. Empty-drag marquee selection spans tracks, selected-note dragging moves the group with one undo checkpoint, and Delete removes the selection. Notes outside the 36–84 Arrange overview get explicit warning markers instead of appearing as ordinary clamped notes; clicking a marker reveals its real pitch in Piano Roll.
-- **Resizable editor dock:** **Piano Roll / Instrument / Mixer / MIDI / Agents** uses larger rounded navigation pills and explicit tab-to-panel ID scopes. The splitter preserves a useful editor minimum, repeated track context is removed from the strip, and **Focus** expands the active editor to the full workspace. **Split view** restores Arrange. First launch defaults to a 400 px dock at wide size and 300 px at compact size, leaving more room for Arrange; the user's splitter position is preserved afterward.
+- **Fixed chrome:** 48 px unified header, 64 px transport, and 24 px status bar. Secondary file actions move into **More** at compact widths. The transport and pinned Master use continuous segmented decks rather than competing cards; Play is neutral at rest and amber only while playing. Export is secondary to Play; Record has a persistent red identity and a compact icon-only form.
+- **Persistent Arrange:** track headers and lanes share row geometry and vertical scroll. The ruler is frozen vertically and headers horizontally. Headers include live post-fader L/R meters with clip LEDs, and lanes carry matching track-color rails. Empty-drag marquee selection spans tracks, selected-note dragging moves the group with one undo checkpoint, and Delete removes the selection. Notes outside the 36–84 Arrange overview get explicit warning markers instead of appearing as ordinary clamped notes; clicking a marker reveals its real pitch in Piano Roll. Stronger bar/beat/subdivision tokens and defined note edges keep dense chords readable without changing their geometry.
+- **Resizable editor dock:** **Piano Roll / Instrument / Mixer / MIDI / Agents** uses a padded segmented navigation control with a deep selection surface and explicit tab-to-panel ID scopes. **Ctrl/Cmd+1…5** switches panels, **Ctrl/Cmd+L** opens the instrument library. The splitter preserves a useful editor minimum, repeated track context is removed from the strip, and **Focus** expands the active editor to the full workspace. **Split view** restores Arrange. First launch defaults to a 400 px dock at wide size and 300 px at compact size, leaving more room for Arrange; the user's splitter position is preserved afterward.
 - **Piano Roll:** frozen 72 px keys and 28 px ruler, 22 px rows, independent grid scrolling, a dedicated selection/navigation action bar, contextual note inspector, and velocity lane. **+ Note** remains visible in compact mode. Click/drag audition, pitch-change retriggering, double-click creation, right-edge/Alt-drag resize, box selection, group editing, exact timeline reveal, and gesture-level undo are preserved.
 - **Dense-note behavior:** creation hit testing uses drawn geometry while move/resize uses expanded targets. Overlapping targets resolve by nearest drawn center with deterministic paint-order ties. At 45 px/beat and 1/64 snap, adjacent starts are only 2.8125 px apart and remain covered by regression tests.
 - **Velocity:** simultaneous notes use separate onset-centered stems rather than overlapping duration bars. Hit testing chooses the nearest stem, unselected stems are quieter than primary notes, and the 0/50/100% scale stays in the frozen key gutter.
-- **Instrument:** a padded two-line identity/action header and labeled synthesis/Track Effects modules, with responsive one/two/three-column layout, units, reset affordances, and edited state.
-- **Mixer:** left-aligned bounded track strips, dB/pan readouts, M/S, effects, and pinned Master. The engine exposes one master meter; the UI does not invent per-track or stereo meter data.
-- **MIDI:** a padded, height-responsive panel keeps device, route, arm, quantize, and Record actions reachable at 1080×680. Short docks use tighter vertical spacing and scrolling for reference material.
+- **Instrument:** a 76 px identity banner makes the preset name the panel title, with its track, source badge, family, description, and preset actions in clear hierarchy. Labeled synthesis/Track Effects modules retain responsive one/two/three-column layout, units, reset affordances, and edited state. Oscillator and Envelope cards add live waveform and ADSR displays drawn from the actual parameters—not simulated audio analysis.
+- **Mixer:** responsive track strips flex to fill small sessions and clamp/scroll for dense projects, with dB/pan readouts, M/S, effects, real post-fader L/R meters, peak hold, click-to-reset clip LEDs, and pinned Master. The renderer measures the actual track contribution; no placeholder meter animation is used. The UI-resized `ArcSwap<MeterBank>` grows with the project without allocating in the audio callback.
+- **MIDI:** a padded, height-responsive panel keeps device, route, arm, quantize, and Record actions reachable at 1080×680. Numbered section bands clarify Input device → Input route → Record → How it works; wide docks center a bounded panel instead of leaving a right void, and changing dock panels resets the MIDI scroll position so the title is visible again.
 - **Editing:** gesture-level undo, dirty state, shortcut isolation, arrow-key nudging, box-select/group editing, delete confirmation for nonempty tracks, and an in-app help window.
 
 ## Guided custom instrument studio
@@ -102,6 +101,7 @@ Earlier window captures exposed duplicate egui IDs, collapsed rows, bottom-align
 6. The Piano Roll action bar uses separate bounded copy/control regions; an earlier nested right-to-left layout hid its selection count and gesture hint in the native capture.
 7. Active Record uses a dark warning tint and bright text; the first native active-state capture exposed insufficient contrast from an inverted color mix.
 8. Off-range Arrange notes, dense short-note creation, chord velocity stems, and compact editor minimums have explicit geometry and regression coverage.
+9. Mixer strip widths reserve the scrollbar/gutter so compact sessions do not clip the last strip; MIDI scroll resets on panel changes, and all modal windows share the same non-collapsible frame.
 
 ## Verification performed
 
@@ -109,13 +109,14 @@ Final source checks:
 
 - `cargo fmt --all -- --check` — clean.
 - `cargo check --workspace` — clean.
-- `cargo test --workspace` — **101 passed, 0 failed** (75 app, 8 core, 18 DSP).
+- `cargo test --workspace` — **109 passed, 0 failed** (81 app, 8 core, 20 DSP).
 - `cargo clippy --workspace --all-targets -- -D warnings` — clean.
 - `cargo build -p cadence-app` — successful; the final binary was relaunched for native captures.
 
 Native Windows verification at **1440×900** and **1080×680** included:
 
-- Wide/compact Arrange, Piano Roll, Instrument, Mixer, MIDI, and Agents captures with no egui ID-clash warnings in the process log. The consolidated project bar, 40 px five-tab strip, transport alignment, compact scrolling, and left-aligned mixer/pinned Master were inspected natively.
+- Wide/compact Arrange, Piano Roll, Instrument, and Mixer captures with no egui ID-clash warnings in the process log. The unified 48 px header, segmented transport decks, 40 px five-tab strip, instrument identity banner, live waveform/ADSR previews, compact scrolling, and responsive mixer strips/pinned Master were inspected natively at 1440×900 and 1080×680.
+- The full-app refresh adds live Arrange-header and Mixer L/R meters, stronger grid/note edges, shared modal frames, and keyboard dock/library navigation. Compact 1080×680 Mixer captures verify all four demo strips fit beside Master with the scrollbar reserve; dense projects retain horizontal scrolling.
 - All six agent cards reported the correct installed versions (Antigravity 1.5.31, Codex 0.177.1, Claude Code 2.1.296, OpenCode 2.5.1, Cline 3.0.77, Vibe 3.2.9). Scrolling reached every card action.
 - Delete and Space on Agents preserved the selected Piano Roll note and the `01.01.000` playhead. A real Codex launch from a workspace containing a fake `codex.cmd` opened the trusted npm Codex terminal and changed the card to **Terminal opened**; the fake script’s marker was absent. The test terminal/process tree was closed without issuing a prompt.
 - Piano Roll note selection and paused audition through the master meter; compact inspector units, selection count, Clear/Delete, frozen velocity scale, and separate chord stems.
@@ -143,4 +144,4 @@ These are smoke tests, not a full AT-01–AT-13 acceptance matrix or subjective 
 
 MIDI timing is audio-segment resolution, not sample-accurate. Hotplugging requires Refresh, one input device is supported, and advanced recording/MIDI-file workflows remain on the roadmap. Creator preview requires a track. Factory browser candidates do not yet have the same dry preview as the custom draft. Custom presets remain project-local.
 
-Focus mode temporarily removes the Arrange overview. Arrange has no follow-playhead mode; **Roll follow** is explicitly Piano-Roll-only. There are no per-track/stereo meters, right-click context menu, light theme, or global preset import/export. Visible Delete and keyboard alternatives remain available. The scheduler/voice allocator real-time limits are documented in [ARCHITECTURE.md](ARCHITECTURE.md).
+Focus mode temporarily removes the Arrange overview. Arrange has no follow-playhead mode; **Roll follow** is explicitly Piano-Roll-only. There is no right-click context menu, light theme, or global preset import/export. Visible Delete and keyboard alternatives remain available. The scheduler/voice allocator real-time limits are documented in [ARCHITECTURE.md](ARCHITECTURE.md).

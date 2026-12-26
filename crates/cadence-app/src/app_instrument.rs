@@ -10,7 +10,8 @@ use cadence_core::{
     PluckParams, SynthParams, Track, TrackEffects, Waveform,
 };
 use eframe::egui::{
-    self, Align, Align2, Color32, FontId, Layout, Margin, Pos2, RichText, Sense, Stroke, StrokeKind,
+    self, Align, Align2, Color32, FontId, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke,
+    StrokeKind,
 };
 use std::ops::RangeInclusive;
 
@@ -22,8 +23,11 @@ const RACK_MAX_W: f32 = 1280.0;
 const RACK_WIDE_W: f32 = 1040.0;
 /// Sound-region width that switches synthesis modules to two balanced columns.
 const RACK_2COL_W: f32 = 640.0;
-/// Mixer strip content width; with the card chrome a strip lands at ~120 px.
-const STRIP_CONTENT_W: f32 = 108.0;
+/// Mixer strips flex to fill a small session, then keep a bounded width and
+/// scroll when the project has many tracks. The extra room is for real L/R
+/// meters beside the fader rather than a dead area before Master.
+const MIN_STRIP_CONTENT_W: f32 = 144.0;
+const MAX_STRIP_CONTENT_W: f32 = 300.0;
 /// Pinned master bay width (~144 px).
 const MASTER_BAY_W: f32 = 144.0;
 
@@ -89,10 +93,10 @@ impl CadenceApp {
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
 
-            // Identity header: explicit TRACK -> INSTRUMENT hierarchy with
-            // the track color, a family/source badge, a visible EDITED state
-            // and a prominent Browse library action. Long custom names
-            // truncate instead of pushing the actions out of the rack.
+            // Identity banner: the instrument name is the panel's real title,
+            // with the track it belongs to above it and the preset actions on
+            // the right. One 76 px band replaces the old two-row micro-label
+            // stack, so the rack below starts sooner and scans faster.
             let width = (ui.available_width() - 16.0).max(280.0);
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
@@ -100,89 +104,86 @@ impl CadenceApp {
                 widgets::region(
                     ui,
                     "instrument_header",
-                    egui::vec2(width, 72.0),
+                    egui::vec2(width, 76.0),
                     Layout::top_down(Align::LEFT),
                     |ui| {
                         let rect = ui.max_rect();
-                        ui.painter().rect_filled(rect, 0.0, theme::BG_PANEL);
-                        ui.painter().line_segment(
-                            [rect.left_bottom(), rect.right_bottom()],
+                        let painter = ui.painter();
+                        painter.rect_filled(rect, theme::CORNER_LG, theme::BG_PANEL);
+                        painter.rect_stroke(
+                            rect,
+                            theme::CORNER_LG,
                             theme::HAIRLINE,
+                            StrokeKind::Inside,
                         );
-                        // Row 1: track color, TRACK / INSTRUMENT identity,
-                        // EDITED state and the preset actions.
+                        // Track identity rail: the same color the track uses in
+                        // Arrange, so the instrument always names its owner.
+                        let rail = Rect::from_min_size(
+                            Pos2::new(rect.left() + 1.0, rect.top() + 10.0),
+                            egui::vec2(4.0, rect.height() - 20.0),
+                        );
+                        painter.rect_filled(
+                            rail,
+                            egui::CornerRadius::same(2),
+                            theme::track_color(track.color),
+                        );
+
+                        // Row 1: track context, preset name, preset actions.
                         ui.allocate_ui_with_layout(
-                            egui::vec2(width, 44.0),
+                            egui::vec2(width, 48.0),
                             Layout::left_to_right(Align::Center),
                             |ui| {
-                                ui.spacing_mut().item_spacing.x = 10.0;
-                                ui.add_space(12.0);
-                                let (chip, _) =
-                                    ui.allocate_exact_size(egui::vec2(5.0, 30.0), Sense::hover());
-                                ui.painter()
-                                    .rect_filled(chip, 2.5, theme::track_color(track.color));
-                                let track_w = (width * 0.18).clamp(90.0, 190.0);
+                                ui.add_space(18.0);
+                                let actions_w = if custom_id.is_some() { 268.0 } else { 198.0 };
+                                let title_w = (ui.available_width() - actions_w - 12.0).max(120.0);
                                 ui.allocate_ui_with_layout(
-                                    egui::vec2(track_w, 36.0),
+                                    egui::vec2(title_w, 44.0),
                                     Layout::top_down(Align::LEFT),
                                     |ui| {
                                         ui.spacing_mut().item_spacing.y = 1.0;
-                                        ui.label(
-                                            RichText::new("TRACK")
-                                                .size(9.0)
-                                                .strong()
-                                                .variation("wght", 600.0)
-                                                .extra_letter_spacing(1.2)
-                                                .color(theme::FAINT),
-                                        );
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(&track.name)
-                                                    .size(13.0)
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 8.0;
+                                            ui.label(
+                                                RichText::new(track.name.to_uppercase())
+                                                    .size(9.5)
                                                     .strong()
                                                     .variation("wght", 600.0)
+                                                    .extra_letter_spacing(1.2)
+                                                    .color(theme::FAINT),
+                                            );
+                                            let (badge_text, badge_fg, badge_bg) =
+                                                if custom_id.is_some() {
+                                                    ("CUSTOM", theme::SELECT, theme::SELECT_FILL_SOFT)
+                                                } else if base_preset.is_some() {
+                                                    ("FACTORY", theme::MUTED, theme::BG_RAISED)
+                                                } else {
+                                                    ("TRACK", theme::FAINT, theme::BG_RAISED)
+                                                };
+                                            header_badge(ui, badge_text, badge_fg, badge_bg);
+                                            if edited {
+                                                header_badge(
+                                                    ui,
+                                                    "EDITED",
+                                                    theme::ACCENT_BRIGHT,
+                                                    theme::ACCENT_FILL,
+                                                )
+                                                .on_hover_text(
+                                                    "Different from the loaded snapshot — Reset preset restores it",
+                                                );
+                                            }
+                                        });
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&instrument.name)
+                                                    .size(19.0)
+                                                    .strong()
+                                                    .variation("wght", 650.0)
                                                     .color(theme::TEXT),
                                             )
                                             .truncate(),
                                         );
                                     },
                                 );
-                                widgets::vsep(ui);
-                                let instrument_w = (width * 0.22).clamp(110.0, 230.0);
-                                ui.allocate_ui_with_layout(
-                                    egui::vec2(instrument_w, 36.0),
-                                    Layout::top_down(Align::LEFT),
-                                    |ui| {
-                                        ui.spacing_mut().item_spacing.y = 1.0;
-                                        ui.label(
-                                            RichText::new("INSTRUMENT")
-                                                .size(9.0)
-                                                .strong()
-                                                .variation("wght", 600.0)
-                                                .extra_letter_spacing(1.2)
-                                                .color(theme::FAINT),
-                                        );
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(&instrument.name)
-                                                    .size(12.5)
-                                                    .color(theme::SELECT),
-                                            )
-                                            .truncate(),
-                                        );
-                                    },
-                                );
-                                if edited {
-                                    header_badge(
-                                        ui,
-                                        "EDITED",
-                                        theme::ACCENT_BRIGHT,
-                                        theme::ACCENT_FILL,
-                                    )
-                                    .on_hover_text(
-                                        "Different from the loaded snapshot — Reset preset restores it",
-                                    );
-                                }
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
                                     ui.add_space(4.0);
@@ -225,41 +226,31 @@ impl CadenceApp {
                                 });
                             },
                         );
-                        // Row 2: source badge, family, description and the
+
+                        // Row 2: family and description as metadata, plus the
                         // edited-only Reset preset action.
                         ui.allocate_ui_with_layout(
                             egui::vec2(width, 28.0),
                             Layout::left_to_right(Align::Center),
                             |ui| {
                                 ui.spacing_mut().item_spacing.x = 8.0;
-                                ui.add_space(12.0);
-                                let (badge_text, badge_fg, badge_bg) = if custom_id.is_some() {
-                                    ("CUSTOM", theme::SELECT, theme::SELECT_FILL_SOFT)
-                                } else if base_preset.is_some() {
-                                    ("FACTORY", theme::MUTED, theme::BG_RAISED)
-                                } else {
-                                    ("TRACK", theme::FAINT, theme::BG_RAISED)
-                                };
-                                header_badge(ui, badge_text, badge_fg, badge_bg);
-                                ui.label(
-                                    RichText::new(instrument.kind.family_label())
-                                        .size(11.0)
-                                        .color(theme::SELECT),
+                                ui.add_space(18.0);
+                                header_badge(
+                                    ui,
+                                    instrument.kind.family_label(),
+                                    theme::SELECT,
+                                    theme::SELECT_FILL_SOFT,
                                 );
-                                // Bound the description to the measured remaining
-                                // width minus the reset-button reserve so a long
-                                // custom-preset description can never slide under
-                                // the right-aligned action.
                                 let right_reserve = if edited { 130.0 } else { 8.0 };
                                 let desc_w = (ui.available_width() - right_reserve).max(60.0);
                                 ui.allocate_ui_with_layout(
-                                    egui::vec2(desc_w, 28.0),
+                                    egui::vec2(desc_w, 24.0),
                                     Layout::left_to_right(Align::Center),
                                     |ui| {
                                         ui.add(
                                             egui::Label::new(
                                                 RichText::new(&description)
-                                                    .size(11.5)
+                                                    .size(12.0)
                                                     .color(theme::FAINT),
                                             )
                                             .truncate(),
@@ -280,6 +271,7 @@ impl CadenceApp {
                                         txn.discrete = true;
                                     }
                                 });
+                                widgets::fill(ui);
                             },
                         );
                         widgets::fill(ui);
@@ -537,6 +529,8 @@ impl CadenceApp {
                             // Track strips start at the left like the Arrange
                             // headers; Master remains pinned on the right.
                             let leading = 12.0;
+                            let track_count = self.project.tracks.len();
+                            let strip_w = mixer_strip_width(strips_w, track_count);
                             egui::ScrollArea::both()
                                 .id_salt("mixer_strips_scroll")
                                 .auto_shrink([false, false])
@@ -547,7 +541,7 @@ impl CadenceApp {
                                         for index in 0..self.project.tracks.len() {
                                             let track = self.project.tracks[index].clone();
                                             ui.push_id(("mixer_strip", track.id), |ui| {
-                                                self.show_mixer_strip(ui, &track, fader_h);
+                                                self.show_mixer_strip(ui, &track, fader_h, strip_w);
                                             });
                                         }
                                         ui.add_space(4.0);
@@ -593,7 +587,7 @@ impl CadenceApp {
         widgets::fill(ui);
     }
 
-    fn show_mixer_strip(&mut self, ui: &mut egui::Ui, track: &Track, fader_h: f32) {
+    fn show_mixer_strip(&mut self, ui: &mut egui::Ui, track: &Track, fader_h: f32, strip_w: f32) {
         let track_id = track.id;
         let selected = self.selected_track_id() == Some(track_id);
         let mut volume = track.volume;
@@ -602,6 +596,15 @@ impl CadenceApp {
         let mut solo = track.solo;
         let mut effects = track.effects.clone();
         let mut txn = TxnFlags::default();
+        let meter_state = self
+            .track_meters
+            .get(&track_id)
+            .copied()
+            .unwrap_or_default();
+        let meter_clipped = meter_state
+            .channels
+            .iter()
+            .any(|channel| channel.clip_latched);
 
         let card = theme::card_frame()
             .inner_margin(Margin::symmetric(6, 6))
@@ -609,8 +612,8 @@ impl CadenceApp {
                 // Fixed ~120 px strips: truncating labels expand to the full
                 // available width, which would otherwise stretch the first
                 // strip across the whole mixer and push the others off-screen.
-                ui.set_min_width(STRIP_CONTENT_W);
-                ui.set_max_width(STRIP_CONTENT_W);
+                ui.set_min_width(strip_w);
+                ui.set_max_width(strip_w);
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 6.0;
                     // Header (color bar + names): clicking selects the track.
@@ -648,11 +651,38 @@ impl CadenceApp {
                         self.clear_note_selection();
                     }
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 2.0;
+                        ui.spacing_mut().item_spacing.x = 4.0;
                         txn.absorb(widgets::fader(ui, &mut volume, 0.0..=1.5, fader_h, fmt_db));
                         widgets::paint_db_ticks(ui, fader_h);
+                        let left = meter_state.channels[0];
+                        let right = meter_state.channels[1];
+                        let meter_w = (strip_w - 106.0).clamp(26.0, 64.0);
+                        let meter_response = widgets::stereo_meter(
+                            ui,
+                            left.display,
+                            left.peak,
+                            right.display,
+                            right.peak,
+                            egui::vec2(meter_w, fader_h),
+                            meter_clipped,
+                        );
+                        if meter_response.clicked() {
+                            self.reset_track_meter_peak(track_id);
+                        }
+                        meter_response.on_hover_text(format!(
+                            "{} L / {} R · peaks {} / {}\nPost-fader stereo · click to reset peaks and clip",
+                            theme::format_db(left.display),
+                            theme::format_db(right.display),
+                            theme::format_db(left.peak),
+                            theme::format_db(right.peak),
+                        ));
+                        let scale_w = strip_w - 106.0 - meter_w;
+                        if scale_w > 28.0 {
+                            ui.add_space(4.0);
+                            paint_meter_scale(ui, fader_h);
+                        }
                     });
-                    txn.absorb(widgets::pan_control(ui, &mut pan, STRIP_CONTENT_W));
+                    txn.absorb(widgets::pan_control(ui, &mut pan, strip_w));
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         if widgets::toggle(ui, mute, "M", theme::MUTE, 24.0, 30.0, "Mute").clicked()
@@ -672,7 +702,7 @@ impl CadenceApp {
                         "DELAY",
                         &mut effects.delay_mix,
                         0.0..=1.0,
-                        STRIP_CONTENT_W,
+                        strip_w,
                         &delay_text,
                     ));
                     let reverb_text = format!("{:.0}%", effects.reverb_mix * 100.0);
@@ -681,7 +711,7 @@ impl CadenceApp {
                         "REVERB",
                         &mut effects.reverb_mix,
                         0.0..=1.0,
-                        STRIP_CONTENT_W,
+                        strip_w,
                         &reverb_text,
                     ));
                 });
@@ -822,6 +852,8 @@ impl CadenceApp {
             let mut close = false;
             egui::Window::new("Export WAV")
                 .open(&mut open)
+                .frame(theme::window_frame())
+                .collapsible(false)
                 .resizable(false)
                 .show(context, |ui| {
                     ui.label(
@@ -880,6 +912,8 @@ impl CadenceApp {
             let mut close = false;
             egui::Window::new("Delete track")
                 .open(&mut open)
+                .frame(theme::window_frame())
+                .collapsible(false)
                 .resizable(false)
                 .show(context, |ui| {
                     let (name, notes) = self
@@ -924,6 +958,8 @@ impl CadenceApp {
             let help_pos = viewport.center() - help_window_size * 0.5;
             egui::Window::new("Controls & gestures")
                 .open(&mut open)
+                .frame(theme::window_frame())
+                .collapsible(false)
                 .default_pos(help_pos)
                 .default_size(help_window_size)
                 .show(context, |ui| {
@@ -950,6 +986,8 @@ impl CadenceApp {
             let mut open = self.status_details_open;
             egui::Window::new("Status")
                 .open(&mut open)
+                .frame(theme::window_frame())
+                .collapsible(false)
                 .show(context, |ui| {
                     ui.label(RichText::new(&self.status).size(12.5).color(theme::TEXT));
                 });
@@ -983,7 +1021,8 @@ const HELP_SECTIONS: &[(&str, &[&str])] = &[
     (
         "Tracks & dock",
         &[
-            "+ Track — open the shared instrument library and add a factory or custom track",
+            "+ Track or Ctrl/Cmd+L — open the shared instrument library",
+            "Ctrl/Cmd+1…5 — Piano Roll / Instrument / Mixer / MIDI / Agents",
             "Drag the dock splitter — resize · chevron — collapse / expand",
             "Drag the track-header splitter — resize the header column",
             "Double-click an arrange lane — add a note at the snap grid",
@@ -1028,6 +1067,7 @@ const HELP_SECTIONS: &[(&str, &[&str])] = &[
             "Double-click a parameter value — reset it · Reset preset restores the loaded snapshot",
             "Reset effects — restore drive, delay and reverb defaults in one undoable step",
             "Click a mixer strip name — select its track · Master applies to all tracks",
+            "Track meters — live post-fader L/R · click to reset peak and clip",
             "Click the master meter or peak readout — reset peak and clip indication",
         ],
     ),
@@ -1395,6 +1435,8 @@ fn module_synth_oscillator(
     txn: &mut TxnFlags,
 ) {
     module_card(ui, "Oscillator", |ui| {
+        widgets::waveform_preview(ui, params.waveform, 54.0);
+        ui.add_space(4.0);
         let before = params.waveform;
         widgets::combo_row(
             ui,
@@ -1506,6 +1548,8 @@ fn module_adsr(
     txn: &mut TxnFlags,
 ) {
     module_card(ui, "Envelope", |ui| {
+        widgets::envelope_preview(ui, *attack, *decay, *sustain, *release, 68.0);
+        ui.add_space(4.0);
         txn.absorb(widgets::param_row(
             ui,
             "Attack",
@@ -1859,6 +1903,17 @@ fn module_effect_reverb(
 // Mixer meter helpers
 // ---------------------------------------------------------------------------
 
+/// Content width for one mixer strip. Small sessions flex to use the dock;
+/// dense sessions clamp at the minimum so horizontal scrolling remains useful.
+fn mixer_strip_width(strips_w: f32, track_count: usize) -> f32 {
+    let count = track_count.max(1);
+    let gaps = 8.0 * count.saturating_sub(1) as f32;
+    // Reserve the vertical scrollbar/gutter as well as card chrome. Without
+    // this, a compact four-track session clips the last strip by a few pixels.
+    ((strips_w - 12.0 - 4.0 - 12.0 - gaps - 12.0 * count as f32) / count as f32)
+        .clamp(MIN_STRIP_CONTENT_W, MAX_STRIP_CONTENT_W)
+}
+
 /// Vertical space the strip chrome needs around the fader: card margins and
 /// hairline, color bar, name/instrument labels (measured from the real
 /// fonts), the fader's value readout, pan control, mute/solo row, delay and
@@ -1928,5 +1983,18 @@ fn paint_meter_scale(ui: &mut egui::Ui, meter_h: f32) {
             FontId::monospace(9.0),
             theme::FAINT,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mixer_strips_fill_small_sessions_and_clamp_dense_ones() {
+        assert_eq!(mixer_strip_width(1_296.0, 4), 299.0);
+        assert_eq!(mixer_strip_width(936.0, 4), 209.0);
+        assert_eq!(mixer_strip_width(936.0, 8), MIN_STRIP_CONTENT_W);
+        assert!(mixer_strip_width(1_296.0, 1) <= MAX_STRIP_CONTENT_W);
     }
 }

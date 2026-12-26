@@ -14,6 +14,7 @@ mod midi_panel;
 mod widgets;
 
 use crate::audio;
+use crate::meter::MeterBank;
 use crate::midi::{AudioInput, InputRoute, MidiPortInfo, RecordEvent, ResetReason, TakeStopReason};
 use crate::recording::RawNote;
 use crate::theme;
@@ -25,16 +26,17 @@ use crossbeam_queue::ArrayQueue;
 use eframe::egui::{
     self, Align, CursorIcon, Key, Layout, Margin, Pos2, RichText, Sense, Stroke, Vec2,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 use widgets::{RowResponse, TransportIcon};
 
-pub const TITLE_BAR_H: f32 = 36.0;
-pub const PROJECT_BAR_H: f32 = 40.0;
+/// Single command/title band: brand, project identity, file commands, engine
+/// status and the borderless-window controls share one row.
+pub const HEADER_H: f32 = 48.0;
 pub const TRANSPORT_H: f32 = 64.0;
 pub const STATUS_H: f32 = 24.0;
 pub const TOOLBAR_H: f32 = 38.0;
@@ -232,6 +234,69 @@ impl TxnFlags {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct MeterChannelState {
+    display: f32,
+    peak: f32,
+    peak_hold: f32,
+    clip_latched: bool,
+}
+
+impl MeterChannelState {
+    fn update(&mut self, level: f32, elapsed: f32) {
+        update_meter_channel(
+            &mut self.display,
+            &mut self.peak,
+            &mut self.peak_hold,
+            &mut self.clip_latched,
+            level,
+            elapsed,
+        );
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct TrackMeterState {
+    channels: [MeterChannelState; 2],
+}
+
+fn update_meter_channel(
+    display: &mut f32,
+    peak: &mut f32,
+    peak_hold: &mut f32,
+    clip_latched: &mut bool,
+    level: f32,
+    elapsed: f32,
+) {
+    let level = if level.is_finite() {
+        level.max(0.0)
+    } else {
+        0.0
+    };
+    if level >= 0.999 {
+        *clip_latched = true;
+    }
+    if level >= *display {
+        *display = level;
+    } else {
+        let release = 10.0_f32.powf(-24.0 * elapsed / 20.0);
+        *display = (*display * release).max(level);
+    }
+    if level > 0.0 && level >= *peak {
+        *peak = level;
+        *peak_hold = 1.5;
+    } else if *peak_hold > 0.0 {
+        *peak_hold = (*peak_hold - elapsed).max(0.0);
+    } else if *peak > level {
+        let fall = 10.0_f32.powf(-12.0 * elapsed / 20.0);
+        *peak = (*peak * fall).max(level);
+    }
+}
+
 pub struct CadenceApp {
     project: Project,
     shared: Arc<ArcSwap<Project>>,
@@ -260,12 +325,13 @@ pub struct CadenceApp {
     record_stop_requested: bool,
     pending_transport: Option<PendingTransport>,
     next_record_session: u64,
-    meter: Arc<AtomicU32>,
+    meters: Arc<ArcSwap<MeterBank>>,
     meter_display: f32,
     meter_peak: f32,
     meter_peak_hold: f32,
     last_meter_update: Instant,
     clip_latched: bool,
+    track_meters: BTreeMap<TrackId, TrackMeterState>,
     selected_track: Option<TrackId>,
     /// Primary note used by the existing inspector and keyboard workflows.
     selected_note: Option<(TrackId, NoteId)>,
@@ -326,6 +392,7 @@ pub struct CadenceApp {
     dirty: bool,
     arrange_scroll: Vec2,
     roll_scroll: Vec2,
+    midi_scroll: f32,
     /// Track whose notes the roll was last centered on; when the selected
     /// track differs, the roll re-centers once (user scrolling is preserved
     /// afterwards).
@@ -342,7 +409,9 @@ impl CadenceApp {
         let selected_track = project.tracks.first().map(|track| track.id);
         let shared = Arc::new(ArcSwap::from_pointee(project.clone()));
         let transport = Arc::new(Transport::new());
-        let meter = Arc::new(AtomicU32::new(0.0_f32.to_bits()));
+        let meters = Arc::new(ArcSwap::from_pointee(MeterBank::with_capacity(
+            project.tracks.len().max(1),
+        )));
         let (live_tx, live_rx) = mpsc::channel();
         let midi_input = Arc::new(ArrayQueue::new(1_024));
         let midi_records = Arc::new(ArrayQueue::new(4_096));
@@ -353,7 +422,7 @@ impl CadenceApp {
             Arc::clone(&shared),
             Arc::clone(&transport),
             live_rx,
-            Arc::clone(&meter),
+            Arc::clone(&meters),
             Arc::clone(&midi_input),
             Arc::clone(&midi_records),
             Arc::clone(&record_overflow),
@@ -395,12 +464,13 @@ impl CadenceApp {
             record_stop_requested: false,
             pending_transport: None,
             next_record_session: 1,
-            meter,
+            meters,
             meter_display: 0.0,
             meter_peak: 0.0,
             meter_peak_hold: 0.0,
             last_meter_update: Instant::now(),
             clip_latched: false,
+            track_meters: BTreeMap::new(),
             selected_track,
             selected_note: None,
             selected_notes: BTreeSet::new(),
@@ -452,6 +522,7 @@ impl CadenceApp {
             dirty: false,
             arrange_scroll: Vec2::ZERO,
             roll_scroll: Vec2::ZERO,
+            midi_scroll: 0.0,
             roll_center_track: None,
             roll_reveal_note: None,
             param_drag: false,
@@ -526,6 +597,8 @@ impl CadenceApp {
         {
             self.selected_track = self.project.tracks.first().map(|track| track.id);
         }
+        self.track_meters
+            .retain(|track_id, _| self.project.track(*track_id).is_some());
         self.selected_notes
             .retain(|(track, note)| self.project.note(*track, *note).is_some());
         if self
@@ -569,6 +642,16 @@ impl CadenceApp {
         if self.shared.load_full().as_ref() != &self.project {
             self.shared.store(Arc::new(self.project.clone()));
             self.dirty = true;
+        }
+    }
+
+    fn sync_meter_bank(&self) {
+        let needed = self.project.tracks.len().max(1);
+        if self.meters.load().capacity() < needed {
+            // Resize on the UI thread only. The audio callback keeps using its
+            // current Arc until the next callback loads the new bank.
+            self.meters
+                .store(Arc::new(MeterBank::with_capacity(needed)));
         }
     }
 
@@ -699,6 +782,14 @@ impl CadenceApp {
         self.meter_peak = 0.0;
         self.meter_peak_hold = 0.0;
         self.clip_latched = false;
+    }
+
+    pub(crate) fn reset_track_meter_peak(&mut self, track_id: TrackId) {
+        if let Some(state) = self.track_meters.get_mut(&track_id) {
+            for channel in &mut state.channels {
+                channel.reset();
+            }
+        }
     }
 
     pub fn add_track_instrument(&mut self, instrument: Instrument, source: String, label: &str) {
@@ -992,8 +1083,38 @@ impl CadenceApp {
         });
         let (space, home, cmd_z, cmd_y, cmd_s, delete, escape, left, right, up, down, modified) =
             keys;
+        let dock_tab_keys = context.input(|input| {
+            let command = input.modifiers.command;
+            [
+                command && input.key_pressed(Key::Num1),
+                command && input.key_pressed(Key::Num2),
+                command && input.key_pressed(Key::Num3),
+                command && input.key_pressed(Key::Num4),
+                command && input.key_pressed(Key::Num5),
+            ]
+        });
+        if !self.library_open && !self.custom_dialog_open {
+            for (index, pressed) in dock_tab_keys.into_iter().enumerate() {
+                if pressed {
+                    self.dock_tab = DockTab::ALL[index];
+                    self.dock_open = true;
+                    self.dock_focus = false;
+                    self.note_drag = None;
+                    self.box_select = None;
+                    self.roll_reveal_note = None;
+                    self.midi_scroll = 0.0;
+                    self.status =
+                        format!("{} panel · Ctrl/Cmd+{}", self.dock_tab.label(), index + 1);
+                }
+            }
+        }
         let agents_tab = self.dock_tab == DockTab::Agents;
         let project_keys = project_shortcuts_allowed(text_focus, agents_tab);
+        let library_key =
+            context.input(|input| input.modifiers.command && input.key_pressed(Key::L));
+        if library_key && !text_focus && !agents_tab && !self.library_open {
+            self.open_library(LibraryMode::AddTrack);
+        }
 
         // Save remains available in project text fields, but the Agents
         // workspace is an external-tool surface, not a DAW editing surface.
@@ -1177,10 +1298,14 @@ impl CadenceApp {
     }
 
     // -----------------------------------------------------------------
-    // Custom borderless title bar (fixed 36 px)
+    // Unified header (fixed 48 px): brand, project identity, file and edit
+    // commands, engine status and window controls on one line. Merging the
+    // old title and project bars removes a second half-empty row and lets
+    // the transport deck below carry the top of the workspace.
     // -----------------------------------------------------------------
 
-    fn show_title_bar(&mut self, ui: &mut egui::Ui) {
+    fn show_header(&mut self, ui: &mut egui::Ui) {
+        let compact = ui.ctx().viewport_rect().width() < 1180.0;
         let maximized = ui
             .input(|input| input.viewport().maximized)
             .unwrap_or(false);
@@ -1193,277 +1318,284 @@ impl CadenceApp {
 
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
-            let total_w = ui.available_width();
-            let side_w = if total_w < 1180.0 { 220.0 } else { 250.0 };
-            let center_w = (total_w - side_w * 2.0).max(200.0);
-            let (left_rect, left_drag) =
-                ui.allocate_exact_size(egui::vec2(side_w, TITLE_BAR_H), Sense::click_and_drag());
-            let (_, center_drag) =
-                ui.allocate_exact_size(egui::vec2(center_w, TITLE_BAR_H), Sense::click_and_drag());
-            let (right_rect, _) =
-                ui.allocate_exact_size(egui::vec2(side_w, TITLE_BAR_H), Sense::hover());
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), HEADER_H),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.add_space(12.0);
 
-            let mut left = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(left_rect)
-                    .layout(Layout::left_to_right(Align::Center)),
-            );
-            left.spacing_mut().item_spacing.x = 8.0;
-            left.add_space(12.0);
-            widgets::brand_mark(&mut left);
-            left.label(
-                RichText::new("CADENCE")
-                    .size(13.0)
-                    .strong()
-                    .variation("wght", 650.0)
-                    .extra_letter_spacing(1.4)
-                    .color(theme::TEXT),
-            );
-            left.label(
-                RichText::new("STUDIO")
-                    .size(10.0)
-                    .variation("wght", 500.0)
-                    .extra_letter_spacing(1.2)
-                    .color(theme::MUTED),
-            );
-
-            let mut right = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(right_rect)
-                    .layout(Layout::left_to_right(Align::Center)),
-            );
-            right.spacing_mut().item_spacing.x = 0.0;
-            let drag_w = side_w - 126.0;
-            let (_, right_drag) =
-                right.allocate_exact_size(egui::vec2(drag_w, TITLE_BAR_H), Sense::click_and_drag());
-            if widgets::window_control(&mut right, widgets::WindowControl::Minimize, "Minimize")
-                .clicked()
-            {
-                ui.ctx()
-                    .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-            }
-            let maximize_icon = if maximized {
-                widgets::WindowControl::Restore
-            } else {
-                widgets::WindowControl::Maximize
-            };
-            if widgets::window_control(
-                &mut right,
-                maximize_icon,
-                if maximized { "Restore" } else { "Maximize" },
-            )
-            .clicked()
-            {
-                ui.ctx()
-                    .send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
-            }
-            if widgets::window_control(&mut right, widgets::WindowControl::Close, "Close").clicked()
-            {
-                if self.midi_take_active() {
-                    self.status =
-                        "Stop the MIDI take before closing so its notes can be committed".into();
-                } else {
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-            }
-
-            let handle_drag = |response: &egui::Response| {
-                if response.hovered() {
-                    ui.ctx().set_cursor_icon(CursorIcon::Grab);
-                }
-                if response.drag_started() {
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                }
-                if response.double_clicked() {
-                    ui.ctx()
-                        .send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
-                }
-            };
-            handle_drag(&left_drag);
-            handle_drag(&center_drag);
-            handle_drag(&right_drag);
-            left_drag
-                .clone()
-                .on_hover_text("Drag to move · double-click to maximize");
-            center_drag
-                .clone()
-                .on_hover_text("Drag to move · double-click to maximize");
-            right_drag
-                .clone()
-                .on_hover_text("Drag to move · double-click to maximize");
-        });
-    }
-
-    // -----------------------------------------------------------------
-    // Project identity and file commands (fixed 40 px)
-    // -----------------------------------------------------------------
-
-    fn show_project_bar(&mut self, ui: &mut egui::Ui) {
-        let compact = ui.ctx().viewport_rect().width() < 1180.0;
-        let panel_rect = ui.max_rect();
-        ui.painter().rect_filled(panel_rect, 0.0, theme::BG_PANEL);
-        ui.painter().line_segment(
-            [panel_rect.left_bottom(), panel_rect.right_bottom()],
-            theme::HAIRLINE,
-        );
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = if compact { 6.0 } else { 8.0 };
-
-            // Project identity and file actions share one clear command row;
-            // the title bar above remains quiet and fully draggable.
-            ui.push_id("project_identity", |ui| {
-                ui.label(theme::section_text("Project"));
-                let mut name = self.project.name.clone();
-                let name_response = ui.add(
-                    egui::TextEdit::singleline(&mut name)
-                        .desired_width(if compact { 148.0 } else { 220.0 })
-                        .margin(Margin::symmetric(8, 4))
-                        .font(theme::semibold_font(13.5))
-                        .text_color(theme::TEXT)
-                        .hint_text("Untitled project"),
-                );
-                let mut txn = TxnFlags {
-                    drag_started: name_response.gained_focus(),
-                    drag_stopped: name_response.lost_focus(),
-                    changed: name_response.changed(),
-                    ..TxnFlags::default()
-                };
-                name_response.on_hover_text("Project name — click to rename");
-                if name != self.project.name {
-                    txn.changed = true;
-                    self.txn_commit(&txn);
-                    self.project.name = name;
-                }
-                if self.dirty {
-                    widgets::status_dot(ui, theme::ACCENT, "Unsaved changes");
+                    // Brand: vector mark plus the wordmark on one baseline.
+                    widgets::brand_mark(ui);
+                    ui.add_space(9.0);
                     ui.label(
-                        RichText::new("Unsaved")
-                            .size(10.5)
+                        RichText::new("CADENCE")
+                            .size(12.5)
                             .strong()
-                            .color(theme::ACCENT),
-                    )
-                    .on_hover_text("Unsaved changes — Ctrl+S to save");
-                }
-            });
+                            .variation("wght", 650.0)
+                            .extra_letter_spacing(1.4)
+                            .color(theme::TEXT),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("STUDIO")
+                            .size(9.5)
+                            .strong()
+                            .variation("wght", 520.0)
+                            .extra_letter_spacing(1.3)
+                            .color(theme::MUTED),
+                    );
 
-            widgets::vsep(ui);
-            if widgets::tool_button(ui, "New", "Create a new project").clicked() {
-                self.new_project();
-            }
-            if widgets::tool_button(ui, "Open", "Open a project…").clicked() {
-                self.open_project();
-            }
-            if widgets::action_button(
-                ui,
-                "Save",
-                if self.dirty {
-                    "Save unsaved changes (Ctrl+S)"
-                } else {
-                    "Save project (Ctrl+S)"
+                    ui.add_space(14.0);
+                    widgets::header_rule(ui);
+                    ui.add_space(12.0);
+
+                    // Project identity: quiet caption above the editable name
+                    // well, with the unsaved state attached to the field.
+                    ui.push_id("project_identity", |ui| {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.label(theme::section_text("PROJECT"));
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let mut name = self.project.name.clone();
+                                let name_response = ui.add(
+                                    egui::TextEdit::singleline(&mut name)
+                                        .desired_width(if compact { 126.0 } else { 206.0 })
+                                        .margin(Margin::symmetric(8, 4))
+                                        .font(theme::semibold_font(13.5))
+                                        .text_color(theme::TEXT)
+                                        .hint_text("Untitled project"),
+                                );
+                                let mut txn = TxnFlags {
+                                    drag_started: name_response.gained_focus(),
+                                    drag_stopped: name_response.lost_focus(),
+                                    changed: name_response.changed(),
+                                    ..TxnFlags::default()
+                                };
+                                name_response.on_hover_text("Project name — click to rename");
+                                if name != self.project.name {
+                                    txn.changed = true;
+                                    self.txn_commit(&txn);
+                                    self.project.name = name;
+                                }
+                                if self.dirty {
+                                    widgets::status_dot(
+                                        ui,
+                                        theme::ACCENT,
+                                        "Unsaved changes — Ctrl+S to save",
+                                    );
+                                }
+                            });
+                        });
+                    });
+
+                    ui.add_space(14.0);
+                    widgets::header_rule(ui);
+                    ui.add_space(12.0);
+
+                    // File commands.
+                    if widgets::action_button(ui, "New", "New project (Ctrl+N)", false, true)
+                        .clicked()
+                    {
+                        self.new_project();
+                    }
+                    ui.add_space(6.0);
+                    if widgets::action_button(ui, "Open", "Open a project…", false, true).clicked()
+                    {
+                        self.open_project();
+                    }
+                    ui.add_space(6.0);
+                    let save_tip = if self.dirty {
+                        "Save unsaved changes (Ctrl+S)"
+                    } else {
+                        "Save project (Ctrl+S)"
+                    };
+                    let saved = if self.dirty {
+                        widgets::action_button_emphasis(ui, "Save", save_tip, true)
+                    } else {
+                        widgets::action_button(ui, "Save", save_tip, false, true)
+                    };
+                    if saved.clicked() {
+                        self.save_project();
+                    }
+
+                    ui.add_space(12.0);
+                    widgets::header_rule(ui);
+                    ui.add_space(12.0);
+
+                    if compact {
+                        let mut action = None;
+                        ui.menu_button(
+                            RichText::new("More")
+                                .size(12.0)
+                                .strong()
+                                .color(theme::MUTED),
+                            |ui| {
+                                if ui
+                                    .add_enabled(!self.exporting, egui::Button::new("Export WAV…"))
+                                    .clicked()
+                                {
+                                    action = Some(0);
+                                }
+                                if ui
+                                    .add_enabled(!self.undo.is_empty(), egui::Button::new("Undo"))
+                                    .clicked()
+                                {
+                                    action = Some(1);
+                                }
+                                if ui
+                                    .add_enabled(!self.redo.is_empty(), egui::Button::new("Redo"))
+                                    .clicked()
+                                {
+                                    action = Some(2);
+                                }
+                            },
+                        );
+                        match action {
+                            Some(0) => self.export_dialog_open = true,
+                            Some(1) => self.undo(),
+                            Some(2) => self.redo(),
+                            _ => {}
+                        }
+                    } else {
+                        if widgets::action_button(
+                            ui,
+                            "Export WAV…",
+                            "Render the arrangement to a 24-bit stereo WAV",
+                            false,
+                            !self.exporting,
+                        )
+                        .clicked()
+                        {
+                            self.export_dialog_open = true;
+                        }
+                        ui.add_space(6.0);
+                        if widgets::action_button(
+                            ui,
+                            "Undo",
+                            "Undo (Ctrl+Z)",
+                            false,
+                            !self.undo.is_empty(),
+                        )
+                        .clicked()
+                        {
+                            self.undo();
+                        }
+                        ui.add_space(6.0);
+                        if widgets::action_button(
+                            ui,
+                            "Redo",
+                            "Redo (Ctrl+Y)",
+                            false,
+                            !self.redo.is_empty(),
+                        )
+                        .clicked()
+                        {
+                            self.redo();
+                        }
+                    }
+                    if self.exporting {
+                        ui.add_space(8.0);
+                        ui.spinner();
+                        ui.add_space(6.0);
+                        ui.label(theme::readout_text("Rendering", 10.5, theme::FAINT));
+                    }
+
+                    // The empty stretch of the header is the window drag band.
+                    ui.add_space(8.0);
+                    let right_w = if compact { 280.0 } else { 300.0 };
+                    let spacer_w = (ui.available_width() - right_w).max(0.0);
+                    let (_, drag) = ui.allocate_exact_size(
+                        egui::vec2(spacer_w, HEADER_H),
+                        Sense::click_and_drag(),
+                    );
+                    if drag.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::Grab);
+                    }
+                    if drag.drag_started() {
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                    }
+                    if drag.double_clicked() {
+                        ui.ctx()
+                            .send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                    }
+                    drag.on_hover_text("Drag to move · double-click to maximize");
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if widgets::window_control_sized(
+                            ui,
+                            widgets::WindowControl::Close,
+                            HEADER_H,
+                            "Close",
+                        )
+                        .clicked()
+                        {
+                            if self.midi_take_active() {
+                                self.status = "Stop the MIDI take before closing so its notes can be committed"
+                                    .into();
+                            } else {
+                                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                        }
+                        let maximize_icon = if maximized {
+                            widgets::WindowControl::Restore
+                        } else {
+                            widgets::WindowControl::Maximize
+                        };
+                        if widgets::window_control_sized(
+                            ui,
+                            maximize_icon,
+                            HEADER_H,
+                            if maximized { "Restore" } else { "Maximize" },
+                        )
+                        .clicked()
+                        {
+                            ui.ctx()
+                                .send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                        }
+                        if widgets::window_control_sized(
+                            ui,
+                            widgets::WindowControl::Minimize,
+                            HEADER_H,
+                            "Minimize",
+                        )
+                        .clicked()
+                        {
+                            ui.ctx()
+                                .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                        }
+
+                        ui.add_space(10.0);
+                        if widgets::tool_button(
+                            ui,
+                            if compact { "?" } else { "Help" },
+                            "Help — keyboard shortcuts and mouse gestures (F1 or ?)",
+                        )
+                        .clicked()
+                        {
+                            self.help_open = true;
+                        }
+                        ui.add_space(10.0);
+                        if let Some(error) = &self.audio_error {
+                            widgets::status_pill(ui, theme::WARNING, "OFFLINE", error);
+                        } else {
+                            let rate = format!("{} kHz", self.device_sample_rate / 1_000);
+                            widgets::status_pill(
+                                ui,
+                                theme::OK,
+                                &rate,
+                                "Audio engine online · device sample rate",
+                            );
+                        }
+                        ui.add_space(12.0);
+                    });
                 },
-                self.dirty,
-                true,
-            )
-            .clicked()
-            {
-                self.save_project();
-            }
-            widgets::vsep(ui);
-
-            if compact {
-                let mut action = None;
-                ui.menu_button(
-                    RichText::new("More")
-                        .size(12.0)
-                        .strong()
-                        .color(theme::MUTED),
-                    |ui| {
-                        if ui
-                            .add_enabled(!self.exporting, egui::Button::new("Export WAV…"))
-                            .clicked()
-                        {
-                            action = Some(0);
-                        }
-                        if ui
-                            .add_enabled(!self.undo.is_empty(), egui::Button::new("Undo"))
-                            .clicked()
-                        {
-                            action = Some(1);
-                        }
-                        if ui
-                            .add_enabled(!self.redo.is_empty(), egui::Button::new("Redo"))
-                            .clicked()
-                        {
-                            action = Some(2);
-                        }
-                    },
-                );
-                match action {
-                    Some(0) => self.export_dialog_open = true,
-                    Some(1) => self.undo(),
-                    Some(2) => self.redo(),
-                    _ => {}
-                }
-            } else {
-                if widgets::action_button(
-                    ui,
-                    "Export WAV…",
-                    "Render the arrangement to a 24-bit stereo WAV",
-                    false,
-                    !self.exporting,
-                )
-                .clicked()
-                {
-                    self.export_dialog_open = true;
-                }
-                if widgets::action_button(ui, "Undo", "Undo (Ctrl+Z)", false, !self.undo.is_empty())
-                    .clicked()
-                {
-                    self.undo();
-                }
-                if widgets::action_button(ui, "Redo", "Redo (Ctrl+Y)", false, !self.redo.is_empty())
-                    .clicked()
-                {
-                    self.redo();
-                }
-            }
-            if self.exporting {
-                ui.spinner();
-                ui.label(theme::readout_text("Rendering", 10.5, theme::FAINT));
-            }
-
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if widgets::tool_button(
-                    ui,
-                    if compact { "?" } else { "Help" },
-                    "Help — keyboard shortcuts and mouse gestures (F1 or ?)",
-                )
-                .clicked()
-                {
-                    self.help_open = true;
-                }
-                widgets::vsep(ui);
-                if let Some(error) = &self.audio_error {
-                    widgets::status_dot(ui, theme::WARNING, error);
-                    ui.label(
-                        RichText::new("Audio offline")
-                            .size(11.0)
-                            .strong()
-                            .color(theme::WARNING),
-                    )
-                    .on_hover_text(error);
-                } else {
-                    widgets::status_dot(ui, theme::OK, "Audio engine online");
-                    let rate = format!("{} kHz", self.device_sample_rate / 1_000);
-                    ui.label(theme::readout_text(rate, 11.0, theme::MUTED))
-                        .on_hover_text("Audio engine online · device sample rate");
-                }
-            });
+            );
         });
     }
 
     // -----------------------------------------------------------------
-    // Transport (fixed 64 px, labeled control groups, never wraps)
+    // Transport (fixed 64 px, continuous segmented decks, never wraps)
     // -----------------------------------------------------------------
 
     fn show_transport(&mut self, ui: &mut egui::Ui) {
@@ -1488,29 +1620,24 @@ impl CadenceApp {
         } else {
             "Record"
         };
-        let (transport_w, position_w, loop_w, master_w, gap) = if compact {
-            (184.0, 152.0, 292.0, 164.0, 6.0)
-        } else {
-            (244.0, 164.0, 364.0, 196.0, 8.0)
-        };
-        let tempo_w = 116.0;
-        let group_h = 48.0;
+        let deck_h = 48.0;
+        let transport_w = if compact { 240.0 } else { 252.0 };
+        let position_w = if compact { 146.0 } else { 172.0 };
+        let tempo_w = if compact { 118.0 } else { 138.0 };
+        let loop_w = if compact { 300.0 } else { 352.0 };
+        let master_w = if compact { 180.0 } else { 208.0 };
+        let left_w = transport_w + position_w + tempo_w + loop_w + 3.0;
 
         ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            widgets::control_group(
-                ui,
-                "transport_controls_group",
-                "TRANSPORT",
-                egui::vec2(transport_w, group_h),
-                |ui| {
+            widgets::deck(ui, "transport_deck", egui::vec2(left_w, deck_h), |ui| {
+                widgets::deck_segment(ui, "transport_segment", "TRANSPORT", transport_w, |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     if widgets::transport_button(
                         ui,
                         icon,
                         playing,
                         Some(label),
-                        if compact { 72.0 } else { 76.0 },
+                        if compact { 68.0 } else { 76.0 },
                         "Play / pause (Space)",
                     )
                     .clicked()
@@ -1543,36 +1670,33 @@ impl CadenceApp {
                     {
                         self.toggle_recording();
                     }
-                },
-            );
+                });
 
-            widgets::control_group(
-                ui,
-                "position_group",
-                "POSITION · 4/4",
-                egui::vec2(position_w, group_h),
-                |ui| {
+                widgets::deck_separator(ui);
+
+                let position_caption = if playing {
+                    "POSITION · PLAYING"
+                } else {
+                    "POSITION · 4/4"
+                };
+                widgets::deck_segment(ui, "position_segment", position_caption, position_w, |ui| {
                     widgets::readout_sized(
                         ui,
                         &format_position(position),
-                        if compact { 18.0 } else { 20.0 },
+                        if compact { 17.0 } else { 19.0 },
                         if playing {
                             theme::ACCENT_BRIGHT
                         } else {
                             theme::TEXT
                         },
-                        egui::vec2(if compact { 132.0 } else { 144.0 }, 32.0),
+                        egui::vec2(if compact { 116.0 } else { 132.0 }, 32.0),
                     )
                     .on_hover_text("Position: bar.beat.tick · four quarter-note beats per bar");
-                },
-            );
+                });
 
-            widgets::control_group(
-                ui,
-                "tempo_group",
-                "TEMPO",
-                egui::vec2(tempo_w, group_h),
-                |ui| {
+                widgets::deck_separator(ui);
+
+                widgets::deck_segment(ui, "tempo_segment", "TEMPO", tempo_w, |ui| {
                     let mut tempo = self.project.tempo;
                     let tempo_response = ui.add_enabled(
                         !recording,
@@ -1582,7 +1706,7 @@ impl CadenceApp {
                             .suffix(" BPM")
                             .min_decimals(1)
                             .max_decimals(1)
-                            .min_size(egui::vec2(96.0, 32.0)),
+                            .min_size(egui::vec2(if compact { 84.0 } else { 96.0 }, 32.0)),
                     );
                     let mut txn = TxnFlags {
                         changed: tempo_response.changed(),
@@ -1596,130 +1720,131 @@ impl CadenceApp {
                         self.project.tempo = tempo;
                     }
                     tempo_response.on_hover_text("Tempo in beats per minute");
-                },
-            );
+                });
 
-            widgets::control_group(
-                ui,
-                "loop_group",
-                if recording { "LOOP · LOCKED" } else { "LOOP" },
-                egui::vec2(loop_w, group_h),
-                |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    let mut loop_on = self.project.loop_enabled;
-                    ui.add_enabled_ui(!recording, |ui| {
-                        if widgets::toggle(
-                            ui,
-                            loop_on,
-                            "LOOP",
-                            theme::ACCENT,
-                            32.0,
-                            64.0,
-                            "Toggle loop playback (stop recording to edit)",
-                        )
-                        .clicked()
-                        {
-                            loop_on = !loop_on;
-                        }
-                    });
-                    if !recording && loop_on != self.project.loop_enabled {
-                        let txn = TxnFlags {
-                            discrete: true,
-                            ..TxnFlags::default()
-                        };
-                        self.txn_commit(&txn);
-                        self.project.loop_enabled = loop_on;
-                    }
+                widgets::deck_separator(ui);
 
-                    let mut loop_start = self.project.loop_start;
-                    let mut start_drag = egui::DragValue::new(&mut loop_start)
-                        .range(0.0..=1024.0)
-                        .speed(0.25)
-                        .prefix("In ");
-                    if compact {
-                        start_drag = start_drag
-                            .min_decimals(2)
-                            .max_decimals(2)
-                            .min_size(egui::vec2(96.0, 32.0));
-                    } else {
-                        start_drag = start_drag
-                            .custom_formatter(|value, _| format_position(value))
-                            .custom_parser(parse_position)
-                            .min_size(egui::vec2(132.0, 32.0));
-                    }
-                    let start_response = ui.add_enabled(!recording, start_drag);
-                    let mut txn = TxnFlags {
-                        changed: start_response.changed(),
-                        drag_started: start_response.drag_started(),
-                        drag_stopped: start_response.drag_stopped(),
-                        ..TxnFlags::default()
-                    };
-                    if !recording && loop_start != self.project.loop_start {
-                        txn.changed = true;
-                        self.txn_commit(&txn);
-                        self.project.loop_start = loop_start;
-                    }
-                    start_response.on_hover_text(format!(
-                        "Loop in: {:.2} beats · {}",
-                        self.project.loop_start,
-                        format_position(self.project.loop_start)
-                    ));
-
-                    let mut loop_end = self.project.loop_end;
-                    let mut end_drag = egui::DragValue::new(&mut loop_end)
-                        .range(0.25..=1025.0)
-                        .speed(0.25)
-                        .prefix("Out ");
-                    if compact {
-                        end_drag = end_drag
-                            .min_decimals(2)
-                            .max_decimals(2)
-                            .min_size(egui::vec2(100.0, 32.0));
-                    } else {
-                        end_drag = end_drag
-                            .custom_formatter(|value, _| format_position(value))
-                            .custom_parser(parse_position)
-                            .min_size(egui::vec2(136.0, 32.0));
-                    }
-                    let end_response = ui.add_enabled(!recording, end_drag);
-                    let mut txn = TxnFlags {
-                        changed: end_response.changed(),
-                        drag_started: end_response.drag_started(),
-                        drag_stopped: end_response.drag_stopped(),
-                        ..TxnFlags::default()
-                    };
-                    if !recording && loop_end != self.project.loop_end {
-                        txn.changed = true;
-                        self.txn_commit(&txn);
-                        self.project.loop_end = loop_end;
-                    }
-                    end_response.on_hover_text(format!(
-                        "Loop out: {:.2} beats · {}",
-                        self.project.loop_end,
-                        format_position(self.project.loop_end)
-                    ));
-
-                    if !recording {
-                        self.project.loop_start = self.project.loop_start.clamp(0.0, 1024.0);
-                        self.project.loop_end = self
-                            .project
-                            .loop_end
-                            .max(self.project.loop_start + 0.25)
-                            .min(1025.0);
-                    }
-                },
-            );
-
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                widgets::control_group(
+                widgets::deck_segment(
                     ui,
-                    "master_output_group",
-                    "MASTER OUTPUT",
-                    egui::vec2(master_w, group_h),
+                    "loop_segment",
+                    if recording { "LOOP · LOCKED" } else { "LOOP" },
+                    loop_w,
                     |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
+                        let mut loop_on = self.project.loop_enabled;
+                        ui.add_enabled_ui(!recording, |ui| {
+                            if widgets::toggle(
+                                ui,
+                                loop_on,
+                                "LOOP",
+                                theme::ACCENT,
+                                32.0,
+                                if compact { 56.0 } else { 64.0 },
+                                "Toggle loop playback (stop recording to edit)",
+                            )
+                            .clicked()
+                            {
+                                loop_on = !loop_on;
+                            }
+                        });
+                        if !recording && loop_on != self.project.loop_enabled {
+                            let txn = TxnFlags {
+                                discrete: true,
+                                ..TxnFlags::default()
+                            };
+                            self.txn_commit(&txn);
+                            self.project.loop_enabled = loop_on;
+                        }
+
+                        let mut loop_start = self.project.loop_start;
+                        let mut start_drag = egui::DragValue::new(&mut loop_start)
+                            .range(0.0..=1024.0)
+                            .speed(0.25)
+                            .prefix("In ");
+                        if compact {
+                            start_drag = start_drag
+                                .min_decimals(2)
+                                .max_decimals(2)
+                                .min_size(egui::vec2(92.0, 32.0));
+                        } else {
+                            start_drag = start_drag
+                                .custom_formatter(|value, _| format_position(value))
+                                .custom_parser(parse_position)
+                                .min_size(egui::vec2(116.0, 32.0));
+                        }
+                        let start_response = ui.add_enabled(!recording, start_drag);
+                        let mut txn = TxnFlags {
+                            changed: start_response.changed(),
+                            drag_started: start_response.drag_started(),
+                            drag_stopped: start_response.drag_stopped(),
+                            ..TxnFlags::default()
+                        };
+                        if !recording && loop_start != self.project.loop_start {
+                            txn.changed = true;
+                            self.txn_commit(&txn);
+                            self.project.loop_start = loop_start;
+                        }
+                        start_response.on_hover_text(format!(
+                            "Loop in: {:.2} beats · {}",
+                            self.project.loop_start,
+                            format_position(self.project.loop_start)
+                        ));
+
+                        let mut loop_end = self.project.loop_end;
+                        let mut end_drag = egui::DragValue::new(&mut loop_end)
+                            .range(0.25..=1025.0)
+                            .speed(0.25)
+                            .prefix("Out ");
+                        if compact {
+                            end_drag = end_drag
+                                .min_decimals(2)
+                                .max_decimals(2)
+                                .min_size(egui::vec2(96.0, 32.0));
+                        } else {
+                            end_drag = end_drag
+                                .custom_formatter(|value, _| format_position(value))
+                                .custom_parser(parse_position)
+                                .min_size(egui::vec2(124.0, 32.0));
+                        }
+                        let end_response = ui.add_enabled(!recording, end_drag);
+                        let mut txn = TxnFlags {
+                            changed: end_response.changed(),
+                            drag_started: end_response.drag_started(),
+                            drag_stopped: end_response.drag_stopped(),
+                            ..TxnFlags::default()
+                        };
+                        if !recording && loop_end != self.project.loop_end {
+                            txn.changed = true;
+                            self.txn_commit(&txn);
+                            self.project.loop_end = loop_end;
+                        }
+                        end_response.on_hover_text(format!(
+                            "Loop out: {:.2} beats · {}",
+                            self.project.loop_end,
+                            format_position(self.project.loop_end)
+                        ));
+
+                        if !recording {
+                            self.project.loop_start = self.project.loop_start.clamp(0.0, 1024.0);
+                            self.project.loop_end = self
+                                .project
+                                .loop_end
+                                .max(self.project.loop_start + 0.25)
+                                .min(1025.0);
+                        }
+                    },
+                );
+            });
+
+            // The master bay stays pinned to the right edge as its own deck,
+            // so the two surfaces read as modules of one console.
+            ui.add_space(10.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                widgets::deck(ui, "master_deck", egui::vec2(master_w, deck_h), |ui| {
+                    widgets::deck_segment(ui, "master_segment", "MASTER OUTPUT", master_w, |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
                         let mut master = self.project.master_volume;
-                        let slider_w = if compact { 70.0 } else { 90.0 };
+                        let slider_w = if compact { 64.0 } else { 82.0 };
                         let master_response = widgets::slider(
                             ui,
                             "master_volume_slider",
@@ -1741,7 +1866,7 @@ impl CadenceApp {
                         master_response.on_hover_text("Master volume");
                         ui.label(theme::readout_text(
                             theme::format_db(self.project.master_volume),
-                            11.0,
+                            if compact { 10.0 } else { 11.0 },
                             theme::MUTED,
                         ));
                         let meter_response = widgets::meter(
@@ -1758,8 +1883,9 @@ impl CadenceApp {
                             theme::format_db(self.meter_display),
                             theme::format_db(self.meter_peak)
                         ));
-                    },
-                );
+                    });
+                });
+                ui.add_space(10.0);
             });
         });
     }
@@ -1938,49 +2064,42 @@ impl eframe::App for CadenceApp {
         for message in self.agents.poll() {
             self.status = message;
         }
+        self.sync_meter_bank();
         let elapsed = self
             .last_meter_update
             .elapsed()
             .as_secs_f32()
             .clamp(0.0, 0.25);
         self.last_meter_update = Instant::now();
-        let level = f32::from_bits(self.meter.load(Ordering::Acquire));
-        if level >= 0.999 {
-            self.clip_latched = true;
-        }
-        if level >= self.meter_display {
-            self.meter_display = level;
-        } else {
-            let release = 10.0_f32.powf(-24.0 * elapsed / 20.0);
-            self.meter_display = (self.meter_display * release).max(level);
-        }
-        if level >= self.meter_peak {
-            self.meter_peak = level;
-            self.meter_peak_hold = 1.5;
-        } else if self.meter_peak_hold > 0.0 {
-            self.meter_peak_hold = (self.meter_peak_hold - elapsed).max(0.0);
-        } else if self.meter_peak > level {
-            let fall = 10.0_f32.powf(-12.0 * elapsed / 20.0);
-            self.meter_peak = (self.meter_peak * fall).max(level);
+        let snapshot = self.meters.load().snapshot();
+        update_meter_channel(
+            &mut self.meter_display,
+            &mut self.meter_peak,
+            &mut self.meter_peak_hold,
+            &mut self.clip_latched,
+            snapshot.master,
+            elapsed,
+        );
+        let track_ids: BTreeSet<TrackId> =
+            self.project.tracks.iter().map(|track| track.id).collect();
+        self.track_meters
+            .retain(|track_id, _| track_ids.contains(track_id));
+        for track in &self.project.tracks {
+            let levels = snapshot.levels_for(track.id).unwrap_or([0.0; 2]);
+            let state = self.track_meters.entry(track.id).or_default();
+            state.channels[0].update(levels[0], elapsed);
+            state.channels[1].update(levels[1], elapsed);
         }
         self.handle_shortcuts(&context);
 
-        egui::Panel::top("custom_title_bar")
-            .exact_size(TITLE_BAR_H)
+        egui::Panel::top("header")
+            .exact_size(HEADER_H)
             .frame(
                 egui::Frame::new()
                     .fill(theme::BG_INSET)
                     .inner_margin(Margin::ZERO),
             )
-            .show(ui, |ui| self.show_title_bar(ui));
-        egui::Panel::top("project_bar")
-            .exact_size(PROJECT_BAR_H)
-            .frame(
-                egui::Frame::new()
-                    .fill(theme::BG_PANEL)
-                    .inner_margin(Margin::symmetric(12, 4)),
-            )
-            .show(ui, |ui| self.show_project_bar(ui));
+            .show(ui, |ui| self.show_header(ui));
         egui::Panel::top("transport")
             .exact_size(TRANSPORT_H)
             .frame(
@@ -2127,6 +2246,21 @@ mod tests {
         }
         assert_eq!(DockTab::ALL.len(), 5);
         assert_eq!(DockTab::ALL[4], DockTab::Agents);
+    }
+
+    #[test]
+    fn meter_channel_holds_peak_latches_clip_and_resets() {
+        let mut state = MeterChannelState::default();
+        state.update(1.2, 0.016);
+        assert_eq!(state.display, 1.2);
+        assert_eq!(state.peak, 1.2);
+        assert!(state.clip_latched);
+
+        state.update(0.0, 0.1);
+        assert!(state.display < 1.2, "display did not release");
+        assert_eq!(state.peak, 1.2, "peak did not hold");
+        state.reset();
+        assert_eq!(state, MeterChannelState::default());
     }
 
     #[test]

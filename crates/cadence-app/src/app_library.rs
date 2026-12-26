@@ -194,6 +194,8 @@ impl CadenceApp {
             let position = viewport.center() - size * 0.5;
             egui::Window::new("Instrument library")
                 .open(&mut open)
+                .frame(theme::window_frame())
+                .collapsible(false)
                 .default_pos(position)
                 .default_size(size)
                 .min_size(egui::vec2(680.0, 440.0))
@@ -226,6 +228,7 @@ impl CadenceApp {
             };
             egui::Window::new(title)
                 .open(&mut open)
+                .frame(theme::window_frame())
                 .default_pos(position)
                 .default_size(size)
                 .min_size(if creating {

@@ -292,6 +292,18 @@ impl CadenceApp {
                 egui::vec2(width, 52.0),
                 Layout::left_to_right(Align::Center),
                 |ui| {
+                    let rect = ui.max_rect();
+                    ui.painter().rect_filled(
+                        rect,
+                        theme::CORNER,
+                        theme::mix(theme::BG_PANEL, theme::BG_RAISED, 0.30),
+                    );
+                    ui.painter().rect_stroke(
+                        rect,
+                        theme::CORNER,
+                        theme::HAIRLINE,
+                        egui::StrokeKind::Inside,
+                    );
                     ui.add_space(14.0);
                     ui.label(theme::section_text("Workspace"));
                     let field_w = (ui.available_width() - 112.0).max(120.0);
